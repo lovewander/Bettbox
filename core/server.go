@@ -107,11 +107,11 @@ func readFrame(r io.Reader) ([]byte, error) {
 }
 
 func send(data []byte) {
+	connMu.Lock()
+	defer connMu.Unlock()
 	if conn == nil {
 		return
 	}
-	connMu.Lock()
-	defer connMu.Unlock()
 	if err := writeFrame(conn, data); err != nil {
 		logError("send error: %v", err)
 	}
@@ -120,17 +120,28 @@ func send(data []byte) {
 func startServer(arg string) {
 	_, err := strconv.Atoi(arg)
 
+	var c net.Conn
 	if err != nil {
-		conn, err = net.Dial("unix", arg)
+		c, err = net.Dial("unix", arg)
 	} else {
-		conn, err = net.Dial("tcp", fmt.Sprintf("127.0.0.1:%s", arg))
+		c, err = net.Dial("tcp", fmt.Sprintf("127.0.0.1:%s", arg))
 	}
 	if err != nil {
-		panic(err.Error())
+		logError("dial error: %v", err)
+		os.Exit(1)
 	}
 
+	connMu.Lock()
+	conn = c
+	connMu.Unlock()
+
 	defer func() {
-		_ = conn.Close()
+		connMu.Lock()
+		if conn != nil {
+			_ = conn.Close()
+			conn = nil
+		}
+		connMu.Unlock()
 	}()
 
 	for {
