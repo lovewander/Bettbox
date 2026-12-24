@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'dart:ui';
 
+import 'package:crypto/crypto.dart';
 import 'package:bett_box/common/common.dart';
 import 'package:bett_box/enum/enum.dart';
 import 'package:bett_box/models/models.dart';
@@ -482,15 +483,76 @@ class Utils {
     });
   }
 
+    static final List<int> _secretSeed = utf8.encode('Bettbox-Secret-v2');
+
+  List<int> _deriveSecretKey(List<int> salt, String label) {
+    return Hmac(sha256, _secretSeed)
+        .convert([...salt, ...utf8.encode(label)])
+        .bytes;
+  }
+
+  List<int> _xorKeystream(List<int> encKey, List<int> iv, List<int> input) {
+    final out = List<int>.filled(input.length, 0);
+    var offset = 0;
+    var counter = 0;
+    while (offset < input.length) {
+      final block = Hmac(sha256, encKey).convert([
+        ...iv,
+        (counter >> 24) & 0xff,
+        (counter >> 16) & 0xff,
+        (counter >> 8) & 0xff,
+        counter & 0xff,
+      ]).bytes;
+      for (var i = 0; i < block.length && offset < input.length; i++, offset++) {
+        out[offset] = input[offset] ^ block[i];
+      }
+      counter++;
+    }
+    return out;
+  }
+
+  bool _constantTimeBytesEquals(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+  }
+
   String encryptSecret(String raw) {
     if (raw.isEmpty) return raw;
-    const salt = 'Bettbox';
-    final step1 = base64.encode(utf8.encode(raw));
-    final step2 = base64.encode(utf8.encode('$salt:$step1'));
-    return 'ENC~$step2';
+    final random = Random.secure();
+    final salt = List<int>.generate(16, (_) => random.nextInt(256));
+    final iv = List<int>.generate(16, (_) => random.nextInt(256));
+    final encKey = _deriveSecretKey(salt, 'enc');
+    final macKey = _deriveSecretKey(salt, 'mac');
+    final cipher = _xorKeystream(encKey, iv, utf8.encode(raw));
+    final mac = Hmac(sha256, macKey).convert([...salt, ...iv, ...cipher]).bytes;
+    return 'ENC2~${base64UrlEncode(salt)}~${base64UrlEncode(iv)}~${base64UrlEncode(cipher)}~${base64UrlEncode(mac)}';
   }
 
   String decryptSecret(String text) {
+    if (text.startsWith('ENC2~')) {
+      try {
+        final parts = text.split('~');
+        if (parts.length != 5) return text;
+        final salt = base64Url.decode(parts[1]);
+        final iv = base64Url.decode(parts[2]);
+        final cipher = base64Url.decode(parts[3]);
+        final mac = base64Url.decode(parts[4]);
+        final encKey = _deriveSecretKey(salt, 'enc');
+        final macKey = _deriveSecretKey(salt, 'mac');
+        final expectedMac = Hmac(
+          sha256,
+          macKey,
+        ).convert([...salt, ...iv, ...cipher]).bytes;
+        if (!_constantTimeBytesEquals(mac, expectedMac)) return text;
+        return utf8.decode(_xorKeystream(encKey, iv, cipher));
+      } catch (_) {
+        return text;
+      }
+    }
     if (!text.startsWith('ENC~')) return text;
     try {
       const salt = 'Bettbox';
