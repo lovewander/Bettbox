@@ -416,10 +416,7 @@ class Request {
   }
 
   List<String> _getPrimaryIpSources() {
-    final locale = Intl.getCurrentLocale().toLowerCase();
-    final isZh = locale.startsWith('zh');
-    return [
-      isZh ? 'http://ip-api.com/json/?lang=zh-CN' : 'http://ip-api.com/json',
+    return const [
       'https://get.geojs.io/v1/ip/geo.json',
     ];
   }
