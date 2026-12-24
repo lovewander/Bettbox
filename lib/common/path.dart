@@ -212,6 +212,10 @@ class AppPath {
     final directory = await dataDir.future;
     return join(directory.path, '${AppIdentity.dataDirName}.control.port');
   }
+  Future<String> get controlTokenFilePath async {
+    final directory = await dataDir.future;
+    return join(directory.path, '${AppIdentity.dataDirName}.control.token');
+  }
 
   Future<String> get sharedPreferencesPath async {
     final directory = await dataDir.future;
