@@ -1,10 +1,10 @@
-name: Build Windows (Installer & Portable)
+name: Build Windows & Android
 
 on:
   workflow_dispatch:
     inputs:
       compatible:
-        description: 'Build compatible version for older CPUs'
+        description: 'Build compatible version for older CPUs (Windows)'
         required: false
         default: false
         type: boolean
@@ -22,7 +22,7 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           submodules: recursive
           fetch-depth: 1
@@ -36,7 +36,7 @@ jobs:
           targets: x86_64-pc-windows-msvc
 
       - name: Setup Golang
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
           go-version: '1.26'
@@ -102,7 +102,7 @@ jobs:
           dart @argsList
 
       - name: Upload Windows Installer Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Bettbox-windows-amd64-installer
           path: dist/*.exe
@@ -110,8 +110,84 @@ jobs:
 
       - name: Upload Windows Portable Artifact
         if: inputs.standard != true
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Bettbox-windows-amd64-portable
           path: dist/*.zip
+          if-no-files-found: error
+
+  build-android:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Setup Rust (Android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Setup Keystore (Optional)
+        if: ${{ secrets.KEYSTORE != '' }}
+        run: |
+          echo "${{ secrets.KEYSTORE }}" | base64 --decode > android/app/keystore.jks
+          echo "keyAlias=${{ secrets.KEY_ALIAS }}" >> android/local.properties
+          echo "storePassword=${{ secrets.STORE_PASSWORD }}" >> android/local.properties
+          echo "keyPassword=${{ secrets.KEY_PASSWORD }}" >> android/local.properties
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: 'gradle'
+
+      - name: Setup Android NDK
+        shell: bash
+        run: |
+          NDK_VERSION="28.2.13676358"
+          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" >/dev/null 2>&1 || true
+          echo "ANDROID_NDK=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
+
+      - name: Setup Golang
+        uses: actions/setup-go@v6
+        with:
+          go-download-base-url: 'https://github.com/MetaCubeX/go/releases/download/build'
+          go-version: '1.26'
+          cache-dependency-path: core/go.sum
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.47.9'
+          channel: 'stable'
+          cache: true
+
+      - name: Clean Gradle
+        run: |
+          cd android
+          flutter clean
+
+      - name: Build Android APK (ARMv8)
+        shell: bash
+        run: |
+          flutter pub get
+          dart run build_runner build
+          args=(setup.dart android --arch arm64)
+          if [ "${{ inputs.standard }}" = "true" ]; then
+            args+=(--standard)
+          fi
+          dart "${args[@]}"
+
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: Bettbox-android-arm64${{ inputs.standard == true && '-standard' || '' }}-apk
+          path: dist/*.apk
           if-no-files-found: error
