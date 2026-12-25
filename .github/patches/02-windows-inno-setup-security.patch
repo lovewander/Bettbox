@@ -7,7 +7,7 @@ diff --git a/windows/packaging/exe/inno_setup.iss b/windows/packaging/exe/inno_s
    ShouldCleanUserData: Boolean;
 +  HelperDisabledForUpgrade: Boolean;
 +
-+function BCryptGenRandom(hAlgorithm: Cardinal; var pbBuffer: Byte; cbBuffer: Cardinal; dwFlags: Cardinal): Integer;
++function BCryptGenRandom(hAlgorithm: LongWord; var pbBuffer: LongWord; cbBuffer: LongWord; dwFlags: LongWord): Integer;
 +  external 'BCryptGenRandom@bcrypt.dll stdcall delayload';
  
  function IsProcessRunning(ProcessName: String): Boolean;
@@ -28,21 +28,19 @@ diff --git a/windows/packaging/exe/inno_setup.iss b/windows/packaging/exe/inno_s
      Exec('sc', 'config {{HELPER_SERVICE_NAME}} start= disabled', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
      Exec('sc', 'stop {{HELPER_SERVICE_NAME}}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
  
-@@ -133,16 +139,39 @@
+@@ -133,16 +139,36 @@
    Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
  end;
  
 +function IsValidHexKey(Key: String): Boolean;
 +var
 +  i: Integer;
-+  Ch: Char;
 +begin
 +  Result := Length(Key) = 64;
 +  if not Result then Exit;
 +  for i := 1 to 64 do
 +  begin
-+    Ch := Key[i];
-+    if not (((Ch >= '0') and (Ch <= '9')) or ((Ch >= 'a') and (Ch <= 'f')) or ((Ch >= 'A') and (Ch <= 'F'))) then
++    if Pos(Copy(Key, i, 1), '0123456789abcdefABCDEF') = 0 then
 +    begin
 +      Result := False;
 +      Exit;
@@ -54,24 +52,23 @@ diff --git a/windows/packaging/exe/inno_setup.iss b/windows/packaging/exe/inno_s
  var
    i: Integer;
    HexChars: String;
-+  RandomByte: Byte;
++  RandomVal: LongWord;
  begin
    HexChars := '0123456789abcdef';
    Result := '';
 -  for i := 1 to 64 do
 -  begin
 -    Result := Result + Copy(HexChars, Random(16) + 1, 1);
-+  Randomize;
 +  for i := 1 to 32 do
 +  begin
-+    RandomByte := 0;
-+    if BCryptGenRandom(0, RandomByte, 1, $00000002) <> 0 then
-+      RandomByte := Byte(Random(256));
-+    Result := Result + Copy(HexChars, (RandomByte shr 4) + 1, 1) + Copy(HexChars, (RandomByte and $0F) + 1, 1);
++    RandomVal := 0;
++    if BCryptGenRandom(0, RandomVal, 1, $00000002) <> 0 then
++      RandomVal := Random(256);
++    Result := Result + Copy(HexChars, ((RandomVal shr 4) and $0F) + 1, 1) + Copy(HexChars, (RandomVal and $0F) + 1, 1);
    end;
  end;
  
-@@ -169,11 +198,12 @@
+@@ -169,11 +195,12 @@
    HelperPath := ExpandConstant('{app}\{{HELPER_EXECUTABLE_NAME}}');
    
    Exec('sc', 'stop ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
@@ -87,7 +84,7 @@ diff --git a/windows/packaging/exe/inno_setup.iss b/windows/packaging/exe/inno_s
  
    AuthKey := '';
    if RegQueryMultiStringValue(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Services\' + ServiceName, 'Environment', ExistingEnv) then
-@@ -185,7 +215,7 @@
+@@ -185,7 +212,7 @@
      end;
    end;
  
@@ -96,7 +93,7 @@ diff --git a/windows/packaging/exe/inno_setup.iss b/windows/packaging/exe/inno_s
    begin
      AuthKey := GenerateAuthKey;
    end;
-@@ -232,7 +262,7 @@
+@@ -232,7 +259,7 @@
    
    for i := 0 to GetArrayLength(TaskNames)-1 do
    begin
@@ -105,7 +102,7 @@ diff --git a/windows/packaging/exe/inno_setup.iss b/windows/packaging/exe/inno_s
    end;
  end;
  
-@@ -310,6 +340,18 @@
+@@ -310,6 +337,18 @@
    if CurStep = ssPostInstall then
    begin
      RegisterHelperService;
