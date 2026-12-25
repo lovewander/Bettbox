@@ -1,0 +1,220 @@
+diff --git a/core/hub.go b/core/hub.go
+--- a/core/hub.go
++++ b/core/hub.go
+@@ -377,23 +377,35 @@
+ 		fn("core not initialized")
+ 		return
+ 	}
++	var params = &ChangeProxyParams{}
++	if err := json.Unmarshal([]byte(data), params); err != nil {
++		fn(err.Error())
++		return
++	}
++	if params.GroupName == nil || params.ProxyName == nil {
++		fn("invalid change proxy params")
++		return
++	}
++	groupName := *params.GroupName
++	proxyName := *params.ProxyName
+ 	runLock.Lock()
+ 	go func() {
+ 		defer runLock.Unlock()
+-		var params = &ChangeProxyParams{}
+-		err := json.Unmarshal([]byte(data), params)
+-		if err != nil {
+-			fn(err.Error())
+-			return
+-		}
+-		groupName := *params.GroupName
+-		proxyName := *params.ProxyName
++		defer func() {
++			if r := recover(); r != nil {
++				fn(fmt.Sprintf("change proxy panic: %v", r))
++			}
++		}()
+ 		group, ok := tunnel.Proxies()[groupName]
+ 		if !ok {
+ 			fn("Not found group")
+ 			return
+ 		}
+-		adapterProxy := group.(*adapter.Proxy)
++		adapterProxy, ok := group.(*adapter.Proxy)
++		if !ok {
++			fn("Invalid proxy group")
++			return
++		}
+ 		selector, ok := adapterProxy.ProxyAdapter.(outboundgroup.SelectAble)
+ 		if !ok {
+ 			fn("Group is not selectable")
+@@ -704,7 +716,9 @@
+ 
+ func handleUpdateExternalProvider(providerName string, fn func(value string)) {
+ 	go func() {
++		runLock.Lock()
+ 		externalProvider, exist := externalProviders[providerName]
++		runLock.Unlock()
+ 		if !exist {
+ 			fn("external provider is not exist")
+ 			return
+diff --git a/core/server.go b/core/server.go
+--- a/core/server.go
++++ b/core/server.go
+@@ -145,7 +145,7 @@
+ 	}()
+ 
+ 	for {
+-		data, err := readFrame(conn)
++		data, err := readFrame(c)
+ 		if err != nil {
+ 			if err != io.EOF {
+ 				logError("read error: %v", err)
+diff --git a/core/toolbox/tool_proxy.go b/core/toolbox/tool_proxy.go
+--- a/core/toolbox/tool_proxy.go
++++ b/core/toolbox/tool_proxy.go
+@@ -175,12 +175,6 @@
+ 		if _, err := io.WriteString(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+ 			return
+ 		}
+-		if buffered := reader.Buffered(); buffered > 0 {
+-			data, _ := reader.Peek(buffered)
+-			if _, err := remote.Write(data); err != nil {
+-				return
+-			}
+-		}
+ 	} else {
+ 		req.Header.Del("Proxy-Authorization")
+ 		req.Header.Del("Proxy-Connection")
+diff --git a/core/lib_android.go b/core/lib_android.go
+--- a/core/lib_android.go
++++ b/core/lib_android.go
+@@ -41,18 +41,24 @@
+ }
+ 
+ func (t *TunHandler) close() {
+-	_ = t.limit.Acquire(context.TODO(), 4)
+-	defer t.limit.Release(4)
+ 	removeTunHook()
+ 	if t.listener != nil {
+ 		_ = t.listener.Close()
+ 	}
++	t.listener = nil
++
++	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++	defer cancel()
++	if t.limit.Acquire(ctx, 4) != nil {
++		log.Warnln("[APP] TunHandler.close timed out waiting for active JNI callbacks")
++		return
++	}
++	defer t.limit.Release(4)
+ 
+ 	if t.callback != nil {
+ 		releaseObject(t.callback)
+-	}
+-	t.callback = nil
+-	t.listener = nil
++		t.callback = nil
++	}
+ }
+ 
+ func (t *TunHandler) handleProtect(fd int) {
+@@ -90,7 +96,7 @@
+ 
+ var (
+ 	tunLock    sync.Mutex
+-	runTime    *time.Time
++	runTime    atomic.Int64
+ 	errBlocked = errors.New("blocked")
+ 	tunHandler atomic.Pointer[TunHandler]
+ )
+@@ -113,7 +119,7 @@
+ func handleStopTun() {
+ 	tunLock.Lock()
+ 	defer tunLock.Unlock()
+-	runTime = nil
++	runTime.Store(0)
+ 	handler := tunHandler.Swap(nil)
+ 	if handler != nil {
+ 		handler.close()
+@@ -127,12 +133,12 @@
+ 	handleStopTun()
+ 	tunLock.Lock()
+ 	defer tunLock.Unlock()
+-	now := time.Now()
+-	runTime = &now
++	runTime.Store(time.Now().UnixMilli())
+ 	if fd != 0 {
+ 		if currentConfig == nil {
+ 			log.Warnln("[APP] handleStartTun called before setupConfig")
+-			runTime = nil
++			runTime.Store(0)
++			_ = syscall.Close(fd)
+ 			releaseObject(callback)
+ 			return false
+ 		}
+@@ -147,7 +153,7 @@
+ 		if tunListener == nil {
+ 			tunHandler.Store(nil)
+ 			handler.close()
+-			runTime = nil
++			runTime.Store(0)
+ 			return false
+ 		}
+ 		log.Infoln("TUN address: %v", tunListener.Address())
+@@ -156,15 +162,18 @@
+ 		closeIdleOutbounds(tunnel.Proxies(), tunnel.Providers())
+ 		resolver.ResetConnection()
+ 		overlay.ActivateAuto()
++	} else if callback != nil {
++		releaseObject(callback)
+ 	}
+ 	return true
+ }
+ 
+ func handleGetRunTime() string {
+-	if runTime == nil {
+-		return ""
+-	}
+-	return strconv.FormatInt(runTime.UnixMilli(), 10)
++	ms := runTime.Load()
++	if ms == 0 {
++		return ""
++	}
++	return strconv.FormatInt(ms, 10)
+ }
+ 
+ func initTunHook() {
+diff --git a/core/Clash.Meta/hub/route/server.go b/core/Clash.Meta/hub/route/server.go
+--- a/core/Clash.Meta/hub/route/server.go
++++ b/core/Clash.Meta/hub/route/server.go
+@@ -105,20 +105,20 @@
+ func router(isDebug bool, secret string, dohServer string, cors Cors) *chi.Mux {
+ 	r := chi.NewRouter()
+ 	cors.Apply(r)
+-	if isDebug {
+-		r.Mount("/debug", func() http.Handler {
+-			r := chi.NewRouter()
+-			r.Put("/gc", func(w http.ResponseWriter, r *http.Request) {
+-				debug.FreeOSMemory()
+-			})
+-			handler := middleware.Profiler
+-			r.Mount("/", handler())
+-			return r
+-		}())
+-	}
+ 	r.Group(func(r chi.Router) {
+ 		if secret != "" {
+ 			r.Use(authentication(secret))
++		}
++		if isDebug {
++			r.Mount("/debug", func() http.Handler {
++				r := chi.NewRouter()
++				r.Put("/gc", func(w http.ResponseWriter, r *http.Request) {
++					debug.FreeOSMemory()
++				})
++				handler := middleware.Profiler
++				r.Mount("/", handler())
++				return r
++			}())
+ 		}
+ 		r.Get("/", hello)
+ 		r.Get("/logs", getLogs)

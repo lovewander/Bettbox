@@ -1,0 +1,609 @@
+diff --git a/lib/common/system/windows.dart b/lib/common/system/windows.dart
+--- a/lib/common/system/windows.dart
++++ b/lib/common/system/windows.dart
+@@ -280,7 +280,7 @@
+       'sc',
+       'create',
+       appHelperService,
+-      'binPath= "${appPath.helperPath}"',
++      'binPath= "\\"${appPath.helperPath}\\""',
+       'start= ${AppIdentity.isDev ? 'demand' : 'auto'}',
+       '&&',
+       'reg',
+@@ -331,9 +331,17 @@
+     await Process.run('sc', ['stop', appHelperService]);
+   }
+ 
++  String _escapeXml(String value) => value
++      .replaceAll('&', '&amp;')
++      .replaceAll('<', '&lt;')
++      .replaceAll('>', '&gt;')
++      .replaceAll('"', '&quot;')
++      .replaceAll("'", '&apos;');
++
+   Future<bool> registerTask(String appName) async {
+-    final executablePath = Platform.resolvedExecutable;
+-    final workingDirectory = dirname(executablePath);
++    final executablePath = _escapeXml(Platform.resolvedExecutable);
++    final workingDirectory = _escapeXml(dirname(Platform.resolvedExecutable));
++    final escapedAppName = _escapeXml(appName);
+ 
+     final taskXml =
+         '''
+@@ -341,7 +349,7 @@
+ <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+   <RegistrationInfo>
+     <Description>开机自动启动代理服务</Description>
+-    <URI>\\$appName</URI>
++    <URI>\\$escapedAppName</URI>
+   </RegistrationInfo>
+   <Principals>
+     <Principal id="Author">
+@@ -387,16 +395,16 @@
+     final commandLine = [
+       '/Create',
+       '/TN',
+-      appName,
++      '"$appName"',
+       '/XML',
+-      '%s',
++      '"$taskPath"',
+       '/F',
+     ].join(' ');
+-    return runas('schtasks', commandLine.replaceFirst('%s', taskPath));
++    return runas('schtasks', commandLine);
+   }
+ 
+   Future<bool> unregisterTask(String appName) async {
+-    final commandLine = ['/Delete', '/TN', appName, '/F'].join(' ');
++    final commandLine = ['/Delete', '/TN', '"$appName"', '/F'].join(' ');
+     return runas('schtasks', commandLine);
+   }
+ }
+diff --git a/lib/common/system.dart b/lib/common/system.dart
+--- a/lib/common/system.dart
++++ b/lib/common/system.dart
+@@ -145,7 +145,9 @@
+     if (result.exitCode != 0) return false;
+     final parts = result.stdout.toString().trim().split(' ');
+     if (parts.length < 2) return false;
+-    return parts.first.startsWith(ownerPrefix) && parts.last.contains('s');
++    return parts.first.startsWith(ownerPrefix) &&
++        parts.last.length >= 4 &&
++        parts.last[3] == 's';
+   }
+ 
+   static Future<bool> _hasCoreCapabilities() async {
+@@ -212,7 +214,6 @@
+       }
+       var quarantineCleared = true;
+       const quarantineAttr = 'com.apple.quarantine';
+-      final core = _shellEscape(appPath.corePath);
+ 
+       final xattrCheck = await Process.run('/usr/bin/xattr', [
+         '-p',
+@@ -236,10 +237,17 @@
+         }
+       }
+ 
+-      final shell = 'chown root:admin $core && chmod u+s $core';
+       final result = await Process.run('osascript', [
+         '-e',
+-        'do shell script "$shell" with administrator privileges',
++        'on run argv',
++        '-e',
++        'set p to quoted form of (item 1 of argv)',
++        '-e',
++        'do shell script "chown root:admin " & p & " && chmod u+s " & p with administrator privileges',
++        '-e',
++        'end run',
++        '--',
++        appPath.corePath,
+       ]);
+ 
+       if (result.exitCode != 0) {
+diff --git a/lib/controller.dart b/lib/controller.dart
+--- a/lib/controller.dart
++++ b/lib/controller.dart
+@@ -117,6 +117,7 @@
+   bool _downloadWatched = false;
+   bool _isUpdateDialogOpen = false;
+   bool _isUpdateChecked = false;
++  bool _isInstallingUpdate = false;
+   Timer? _updateCheckTimer;
+   bool _resumeAfterInstall = false;
+   Future<void>? _initCoreFuture;
+@@ -314,6 +315,9 @@
+           final res = await _requestAdmin(true);
+           if (res.needRestart) {
+             await restartCore();
++            await globalState.handleStart([updateRunTime, updateTraffic]);
++            _backgroundLoad();
++            _scheduleCheckIpRefresh();
+             return;
+           }
+           await globalState.handleStart([updateRunTime, updateTraffic]);
+diff --git a/lib/common/scroll.dart b/lib/common/scroll.dart
+--- a/lib/common/scroll.dart
++++ b/lib/common/scroll.dart
+@@ -139,6 +139,13 @@
+   });
+ 
+   bool _isInit = false;
++  bool _disposed = false;
++
++  @override
++  void dispose() {
++    _disposed = true;
++    super.dispose();
++  }
+ 
+   @override
+   bool applyContentDimensions(double minScrollExtent, double maxScrollExtent) {
+@@ -146,9 +153,9 @@
+       correctPixels(maxScrollExtent);
+       _isInit = true;
+       WidgetsBinding.instance.addPostFrameCallback((_) {
+-        if (!hasPixels) return;
+-        if (pixels != maxScrollExtent) {
+-          jumpTo(maxScrollExtent);
++        if (_disposed || !hasPixels || !hasContentDimensions) return;
++        if (pixels != this.maxScrollExtent) {
++          jumpTo(this.maxScrollExtent);
+         } else {
+           notifyListeners();
+         }
+diff --git a/lib/common/smooth_scroll.dart b/lib/common/smooth_scroll.dart
+--- a/lib/common/smooth_scroll.dart
++++ b/lib/common/smooth_scroll.dart
+@@ -298,7 +298,13 @@
+   }
+ 
+   void _tick(Duration elapsed) {
+-    if (_disposed || !position.hasPixels || !position.hasContentDimensions) {
++    if (_disposed) {
++      return;
++    }
++    if (!position.hasPixels || !position.hasContentDimensions) {
++      if (_ticker.isActive) {
++        _ticker.stop();
++      }
+       return;
+     }
+ 
+diff --git a/lib/manager/smart_auto_stop_manager.dart b/lib/manager/smart_auto_stop_manager.dart
+--- a/lib/manager/smart_auto_stop_manager.dart
++++ b/lib/manager/smart_auto_stop_manager.dart
+@@ -42,6 +42,33 @@
+     }
+     _initNativeNetworkListener();
+     _syncSmartStopped();
++    ref.listenManual(vpnSettingProvider, (prev, next) {
++      if (prev?.smartAutoStop != next.smartAutoStop ||
++          prev?.smartAutoStopNetworks != next.smartAutoStopNetworks) {
++        _onSettingsChanged();
++      }
++    });
++    ref.listenManual(runTimeProvider.select((value) => value != null), (
++      prev,
++      next,
++    ) {
++      if (system.isAndroid) {
++        _syncSmartStopped();
++        return;
++      }
++      final isSmartStopped = ref.read(isSmartStoppedProvider);
++      if (!next) {
++        if (!isSmartStopped) _clearOverride();
++        return;
++      }
++      if (isSmartStopped) {
++        ref.read(isSmartStoppedProvider.notifier).set(false);
++        _overridePending = true;
++      }
++      if (prev != true && ref.read(vpnSettingProvider).smartAutoStop) {
++        _debouncedCheckCurrentNetwork();
++      }
++    });
+   }
+ 
+   void _syncSmartStopped() async {
+@@ -69,38 +96,6 @@
+       }
+     };
+     service?.addNativeEventCallback(_nativeEventCallback);
+-  }
+-
+-  @override
+-  void didChangeDependencies() {
+-    super.didChangeDependencies();
+-    ref.listenManual(vpnSettingProvider, (prev, next) {
+-      if (prev?.smartAutoStop != next.smartAutoStop ||
+-          prev?.smartAutoStopNetworks != next.smartAutoStopNetworks) {
+-        _onSettingsChanged();
+-      }
+-    });
+-    ref.listenManual(runTimeProvider.select((value) => value != null), (
+-      prev,
+-      next,
+-    ) {
+-      if (system.isAndroid) {
+-        _syncSmartStopped();
+-        return;
+-      }
+-      final isSmartStopped = ref.read(isSmartStoppedProvider);
+-      if (!next) {
+-        if (!isSmartStopped) _clearOverride();
+-        return;
+-      }
+-      if (isSmartStopped) {
+-        ref.read(isSmartStoppedProvider.notifier).set(false);
+-        _overridePending = true;
+-      }
+-      if (prev != true && ref.read(vpnSettingProvider).smartAutoStop) {
+-        _debouncedCheckCurrentNetwork();
+-      }
+-    });
+   }
+ 
+   void _initConnectivityListener() {
+diff --git a/lib/manager/android_manager.dart b/lib/manager/android_manager.dart
+--- a/lib/manager/android_manager.dart
++++ b/lib/manager/android_manager.dart
+@@ -24,6 +24,7 @@
+   static const _keyboardRetryWindow = Duration(seconds: 1);
+ 
+   ProviderSubscription<HomeWidgetSnapshot>? _homeWidget;
++  ProviderSubscription<bool>? _pendingInitSub;
+   String? _lastHomeWidget;
+   ({Offset position, DateTime time})? _lastTap;
+ 
+@@ -47,7 +48,10 @@
+     WidgetsBinding.instance.removeObserver(this);
+     app.onHomeWidgetAction = null;
+     app.onHomeWidgetsChanged = null;
++    debouncer.cancel(FunctionTag.homeWidget);
+     _homeWidget?.close();
++    _pendingInitSub?.close();
++    _pendingInitSub = null;
+     super.dispose();
+   }
+ 
+@@ -73,8 +77,9 @@
+     final field = focusContext?.findAncestorStateOfType<State<TextField>>();
+     if (editable == null || editable.widget.readOnly || field == null) return;
+     final box = field.context.findRenderObject();
+-    if (box is! RenderBox || !box.hasSize) return;
++    if (box is! RenderBox || !box.attached || !box.hasSize) return;
+     if (!box.size.contains(box.globalToLocal(tap.position))) return;
++    _lastTap = null;
+     editable.requestKeyboard();
+   }
+ 
+@@ -89,6 +94,7 @@
+ 
+   void _setHomeWidgetsActive(bool active) {
+     if (!active) {
++      debouncer.cancel(FunctionTag.homeWidget);
+       _homeWidget?.close();
+       _homeWidget = null;
+       _lastHomeWidget = null;
+@@ -116,16 +122,17 @@
+   }
+ 
+   void _handleHomeWidgetAction(String action) {
++    if (action != 'refresh') return;
+     if (!ref.read(initProvider)) {
+-      late final ProviderSubscription<bool> subscription;
+-      subscription = ref.listenManual(initProvider, (_, isInit) {
++      _pendingInitSub?.close();
++      _pendingInitSub = ref.listenManual(initProvider, (_, isInit) {
+         if (!isInit) return;
+-        subscription.close();
++        _pendingInitSub?.close();
++        _pendingInitSub = null;
+         _handleHomeWidgetAction(action);
+       });
+       return;
+     }
+-    if (action != 'refresh') return;
+     final context = globalState.navigatorKey.currentState?.context;
+     final profile = ref.read(currentProfileProvider);
+     if (context == null || !context.mounted || profile == null) return;
+diff --git a/lib/common/updater.dart b/lib/common/updater.dart
+--- a/lib/common/updater.dart
++++ b/lib/common/updater.dart
+@@ -71,8 +71,12 @@
+       'https://github.com/$repository/releases/download/$tagName/$name';
+ 
+   Future<Directory> get _dir async {
+-    final tempDir = await appPath.tempDir.future;
+-    return Directory(join(tempDir.path, 'update'));
++    if (system.isAndroid) {
++      final tempDir = await appPath.tempDir.future;
++      return Directory(join(tempDir.path, 'update'));
++    }
++    final homeDir = await appPath.homeDirPath;
++    return Directory(join(homeDir, 'update'));
+   }
+ 
+   Future<File?> findDownloaded(String tagName) async {
+@@ -84,7 +88,12 @@
+   Future<void> removeVersion(String version) async {
+     final dir = await _dir;
+     final path = join(dir.path, assetName(version));
+-    for (final file in [File(path), File('$path.part'), File('$path.sig')]) {
++    for (final file in [
++      File(path),
++      File('$path.part'),
++      File('$path.sig'),
++      File('$path.sha256'),
++    ]) {
+       if (file.existsSync()) await file.delete();
+     }
+   }
+@@ -95,7 +104,10 @@
+     for (final entity in dir.listSync()) {
+       final name = basename(entity.path);
+       if (keep != null &&
+-          (name == keep || name == '$keep.part' || name == '$keep.sig')) {
++          (name == keep ||
++              name == '$keep.part' ||
++              name == '$keep.sig' ||
++              name == '$keep.sha256')) {
+         continue;
+       }
+       try {
+@@ -117,9 +129,19 @@
+     await dir.create(recursive: true);
+     await clear(keep: name);
+     final target = File(join(dir.path, name));
+-    if (target.existsSync()) return target;
+-
+     final expected = await _fetchChecksum(tagName, name);
++    if (target.existsSync()) {
++      final cachedPath = target.path;
++      final actual = await Isolate.run(
++        () async =>
++            (await sha256.bind(File(cachedPath).openRead()).first).toString(),
++      );
++      if (actual == expected) {
++        await File('${target.path}.sha256').writeAsString(expected, flush: true);
++        return target;
++      }
++      await target.delete();
++    }
+     final part = File('${target.path}.part');
+     final offset = part.existsSync() ? part.lengthSync() : 0;
+     final response = await _dio.get<ResponseBody>(
+@@ -162,6 +184,7 @@
+       throw 'Update checksum mismatch: $name';
+     }
+     if (system.isMacOS) await _saveCoreSignature(tagName, target);
++    await File('${target.path}.sha256').writeAsString(expected, flush: true);
+     return part.rename(target.path);
+   }
+ 
+@@ -219,6 +242,23 @@
+   }
+ 
+   Future<bool> install(String tagName, File file) async {
++    final sidecar = File('${file.path}.sha256');
++    if (sidecar.existsSync()) {
++      final expected = (await sidecar.readAsString()).trim().toLowerCase();
++      if (expected.isNotEmpty) {
++        final targetPath = file.path;
++        final actual = await Isolate.run(
++          () async =>
++              (await sha256.bind(File(targetPath).openRead()).first).toString(),
++        );
++        if (actual != expected) {
++          try {
++            await file.delete();
++          } catch (_) {}
++          throw 'Update checksum mismatch before install: ${assetName(tagName)}';
++        }
++      }
++    }
+     if (system.isAndroid) return app.installApk(file.path);
+     if (system.isWindows) {
+       final started =
+@@ -268,6 +308,9 @@
+     final source = join(mount.path, '${AppIdentity.productName}.app');
+     if (attach.exitCode != 0 || !Directory(source).existsSync()) {
+       await Process.run('hdiutil', ['detach', mount.path, '-quiet', '-force']);
++      try {
++        await mount.delete();
++      } catch (_) {}
+       return _open('open', file.path);
+     }
+     await Process.start('sh', [
+@@ -294,7 +337,13 @@
+         return _open('xdg-open', dirname(path));
+       }
+       final staged = await file.copy('$target.new');
+-      await Process.run('chmod', ['+x', staged.path]);
++      final chmodRes = await Process.run('chmod', ['+x', staged.path]);
++      if (chmodRes.exitCode != 0) {
++        try {
++          await staged.delete();
++        } catch (_) {}
++        return _open('xdg-open', dirname(path));
++      }
+       await staged.rename(target);
+       await system.restartApp();
+       return true;
+@@ -308,7 +357,7 @@
+         if (path.endsWith('.rpm')) ...[
+           'rpm',
+           '-U',
+-          '--force',
++          '--replacepkgs',
+         ] else ...[
+           'dpkg',
+           '-i',
+diff --git a/lib/controller/app_update.dart b/lib/controller/app_update.dart
+--- a/lib/controller/app_update.dart
++++ b/lib/controller/app_update.dart
+@@ -151,38 +151,48 @@
+   }
+ 
+   Future<void> installAppUpdate() async {
+-    final update = _ref.read(appUpdateStateProvider);
+-    final path = update?.filePath;
+-    if (update == null || path == null) return;
+-    final file = File(path);
+-    if (!file.existsSync()) {
+-      _setAppUpdate(AppUpdate(tagName: update.tagName));
+-      return downloadAppUpdate();
+-    }
+-    if (globalState.isStart) {
+-      final res = await globalState.showMessage(
+-        title: appLocalizations.updateTip,
+-        message: TextSpan(
+-          text: appLocalizations.updateReadyAppTip(AppIdentity.displayName),
+-        ),
+-      );
+-      if (res != true) return;
+-      if (system.isAndroid || system.isLinux) {
+-        await updateStatus(false);
+-        _resumeAfterInstall = true;
+-      }
+-    }
+-    var installed = false;
++    if (_isInstallingUpdate) return;
++    _isInstallingUpdate = true;
+     try {
+-      installed = await appUpdater.install(update.tagName, file);
+-    } catch (e) {
+-      commonPrint.warn('Install failed: ${e.formatErrorLog}', module: 'Update');
+-    }
+-    if (!installed) {
+-      globalState.showNotifier(appLocalizations.updateInstallFailed);
+-    }
+-    if (!installed || (system.isLinux && _exitLock == null)) {
+-      await resumeAfterInstall();
++      final update = _ref.read(appUpdateStateProvider);
++      final path = update?.filePath;
++      if (update == null || path == null) return;
++      final file = File(path);
++      if (!file.existsSync()) {
++        _setAppUpdate(AppUpdate(tagName: update.tagName));
++        _isInstallingUpdate = false;
++        return downloadAppUpdate();
++      }
++      if (globalState.isStart) {
++        final res = await globalState.showMessage(
++          title: appLocalizations.updateTip,
++          message: TextSpan(
++            text: appLocalizations.updateReadyAppTip(AppIdentity.displayName),
++          ),
++        );
++        if (res != true) return;
++        if (system.isAndroid || system.isLinux) {
++          await updateStatus(false);
++          _resumeAfterInstall = true;
++        }
++      }
++      var installed = false;
++      try {
++        installed = await appUpdater.install(update.tagName, file);
++      } catch (e) {
++        commonPrint.warn(
++          'Install failed: ${e.formatErrorLog}',
++          module: 'Update',
++        );
++      }
++      if (!installed) {
++        globalState.showNotifier(appLocalizations.updateInstallFailed);
++      }
++      if (!installed || (system.isLinux && _exitLock == null)) {
++        await resumeAfterInstall();
++      }
++    } finally {
++      _isInstallingUpdate = false;
+     }
+   }
+ 
+@@ -245,7 +255,8 @@
+     if (!supported || !res) {
+       return globalState.openUrl(appUpdater.releaseTagUrl(tagName));
+     }
+-    return status == AppUpdateStatus.ready
++    final latestStatus = _ref.read(appUpdateStateProvider)?.status;
++    return latestStatus == AppUpdateStatus.ready
+         ? installAppUpdate()
+         : downloadAppUpdate();
+   }
+diff --git a/lib/common/media_unlock_checker.dart b/lib/common/media_unlock_checker.dart
+--- a/lib/common/media_unlock_checker.dart
++++ b/lib/common/media_unlock_checker.dart
+@@ -1,6 +1,7 @@
+ import 'dart:async';
+ import 'dart:convert';
+ import 'dart:io';
++import 'dart:math' show Random;
+ 
+ import 'package:dio/dio.dart';
+ import 'package:dio/io.dart';
+diff --git a/lib/common/media_unlock_checker/cn.dart b/lib/common/media_unlock_checker/cn.dart
+--- a/lib/common/media_unlock_checker/cn.dart
++++ b/lib/common/media_unlock_checker/cn.dart
+@@ -60,7 +60,8 @@
+     final dio = _createDio(followRedirects: true);
+     try {
+       final ts = DateTime.now().millisecondsSinceEpoch;
+-      final rand = List.generate(16, (_) => (ts % 16).toRadixString(16)).join();
++      final rng = Random();
++      final rand = List.generate(16, (_) => rng.nextInt(16).toRadixString(16)).join();
+       final res = await dio.get<String>(
+         'https://$ts-$rand.dns-detect.alicdn.com/api/detect/DescribeDNSLookup?cb=cb',
+       );
+diff --git a/lib/views/profiles/edit_profile.dart b/lib/views/profiles/edit_profile.dart
+--- a/lib/views/profiles/edit_profile.dart
++++ b/lib/views/profiles/edit_profile.dart
+@@ -178,13 +178,15 @@
+           await Future.delayed(commonDuration);
+           await appController.updateProfile(profile);
+         } on Object catch (e) {
+-          await globalState.showMessage(
+-            title: appLocalizations.tip,
+-            message: TextSpan(
+-              text: '${profile.label ?? profile.id}: ${e.formatError}',
+-            ),
+-            cancelable: false,
+-          );
++          if (mounted) {
++            await globalState.showMessage(
++              title: appLocalizations.tip,
++              message: TextSpan(
++                text: '${profile.label ?? profile.id}: ${e.formatError}',
++              ),
++              cancelable: false,
++            );
++          }
+         }
+       }
+     }
+diff --git a/lib/common/future.dart b/lib/common/future.dart
+--- a/lib/common/future.dart
++++ b/lib/common/future.dart
+@@ -11,11 +11,17 @@
+     required String functionName,
+   }) {
+     final realTimeout = timeout ?? const Duration(seconds: 30);
+-    Timer(realTimeout + commonDuration, () {
++    final timer = Timer(realTimeout + commonDuration, () {
+       if (onLast != null) {
+         onLast();
+       }
+     });
++    unawaited(
++      future.then<void>(
++        (_) => timer.cancel(),
++        onError: (_, _) => timer.cancel(),
++      ),
++    );
+     return future.withTimeout(
+       timeout: realTimeout,
+       functionName: functionName,

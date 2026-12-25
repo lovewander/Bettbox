@@ -1,0 +1,64 @@
+diff --git a/windows/CMakeLists.txt b/windows/CMakeLists.txt
+--- a/windows/CMakeLists.txt
++++ b/windows/CMakeLists.txt
+@@ -103,10 +103,6 @@
+   CONFIGURATIONS Debug
+   COMPONENT Runtime)
+ 
+-install(PROGRAMS "${CLASH_DIR}/BettboxCore.exe" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+-  CONFIGURATIONS Profile;Release
+-  COMPONENT Runtime)
+-
+ install(PROGRAMS "${CLASH_DIR}/BettboxHelperService.exe" DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
+   CONFIGURATIONS Profile;Release
+   COMPONENT Runtime)
+diff --git a/windows/runner/flutter_window.cpp b/windows/runner/flutter_window.cpp
+--- a/windows/runner/flutter_window.cpp
++++ b/windows/runner/flutter_window.cpp
+@@ -297,7 +297,9 @@
+ 
+   switch (message) {
+     case WM_FONTCHANGE:
+-      flutter_controller_->engine()->ReloadSystemFonts();
++      if (flutter_controller_ && flutter_controller_->engine()) {
++        flutter_controller_->engine()->ReloadSystemFonts();
++      }
+       break;
+     case WM_PASTE:
+       NotifyPaste();
+diff --git a/linux/my_application.cc b/linux/my_application.cc
+--- a/linux/my_application.cc
++++ b/linux/my_application.cc
+@@ -21,8 +21,23 @@
+   return g_build_filename(user_data_dir, APPLICATION_ID, name, nullptr);
+ }
+ 
++static gchar* _get_control_token_path() {
++  const gchar* user_data_dir = g_get_user_data_dir();
++  const gchar* name = _is_dev_build() ? "BettboxDev.control.token" : "Bettbox.control.token";
++  return g_build_filename(user_data_dir, APPLICATION_ID, name, nullptr);
++}
++
+ static void _send_control_command(const char* command) {
+   g_autofree gchar* socket_path = _get_control_socket_path();
++  g_autofree gchar* token_path = _get_control_token_path();
++  g_autofree gchar* raw_token = nullptr;
++  if (!g_file_get_contents(token_path, &raw_token, nullptr, nullptr) || raw_token == nullptr) {
++    return;
++  }
++  g_strstrip(raw_token);
++  if (raw_token[0] == '\0') {
++    return;
++  }
+ 
+   int client_fd = socket(AF_UNIX, SOCK_STREAM, 0);
+   if (client_fd < 0) {
+@@ -35,7 +50,7 @@
+   strncpy(addr.sun_path, socket_path, sizeof(addr.sun_path) - 1);
+ 
+   if (connect(client_fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) {
+-    gchar* payload = g_strdup_printf("%s\n", command);
++    gchar* payload = g_strdup_printf("%s %s\n", raw_token, command);
+     ssize_t bytes_written = write(client_fd, payload, strlen(payload));
+     (void)bytes_written; // Suppress unused result warning
+     g_free(payload);

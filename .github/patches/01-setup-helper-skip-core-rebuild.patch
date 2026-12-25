@@ -1,0 +1,39 @@
+diff --git a/setup.dart b/setup.dart
+--- a/setup.dart
++++ b/setup.dart
+@@ -939,6 +939,17 @@
+       }
+     }
+ 
++    if (actualOut == 'helper') {
++      if (target != Target.windows) {
++        throw '--out helper is only supported for windows';
++      }
++      if (coreHash == null || coreHash.isEmpty) {
++        throw '--core-hash is required when --out=helper';
++      }
++      await Build.buildHelper(target, coreHash);
++      return;
++    }
++
+     final corePaths = await Build.buildCore(
+       target: target,
+       arch: arch,
+@@ -949,17 +960,6 @@
+     );
+ 
+     if (actualOut == 'core-only') {
+-      return;
+-    }
+-
+-    if (actualOut == 'helper') {
+-      if (target != Target.windows) {
+-        throw '--out helper is only supported for windows';
+-      }
+-      if (coreHash == null || coreHash.isEmpty) {
+-        throw '--core-hash is required when --out=helper';
+-      }
+-      await Build.buildHelper(target, coreHash);
+       return;
+     }
+ 

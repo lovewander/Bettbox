@@ -14,6 +14,11 @@ on:
         default: false
         type: boolean
 
+env:
+  GRADLE_OPTS: -Dorg.gradle.vfs.watch=false
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+  SENTRY_BACKEND: none
+
 jobs:
   build-windows:
     runs-on: windows-2022
@@ -30,6 +35,10 @@ jobs:
       - name: Enable Git long paths
         run: git config --global core.longpaths true
 
+      - name: Apply External Patches
+        shell: bash
+        run: bash .github/scripts/apply-patches.sh
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,7 +54,7 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.47.9'
+          flutter-version-file: '.fvmrc'
           channel: 'stable'
           cache: true
 
@@ -54,7 +63,16 @@ jobs:
         run: command -v unzip || choco install unzip -y --no-progress
 
       - name: Install Flutter dependencies
-        run: flutter pub get
+        run: |
+          flutter pub get
+          dart run build_runner build --delete-conflicting-outputs
+
+      - name: Static Checks (Dart & Go & Rust)
+        shell: bash
+        run: |
+          flutter analyze --no-fatal-infos --no-fatal-warnings
+          (cd core && CGO_ENABLED=0 GOEXPERIMENT=nogreenteagc go vet -tags=no_easytier,no_tailscale,no_zerotier,no_fake_tcp,no_naive,with_low_memory . ./toolbox ./authorize)
+          (cd services/helper && TOKEN=0000000000000000000000000000000000000000000000000000000000000000 cargo check --features windows-service)
 
       - name: Build Core
         shell: pwsh
@@ -104,7 +122,7 @@ jobs:
       - name: Upload Windows Installer Artifact
         uses: actions/upload-artifact@v6
         with:
-          name: Bettbox-windows-amd64-installer
+          name: Bettbox-windows-amd64${{ inputs.compatible == true && '-compatible' || '' }}${{ inputs.standard == true && '-standard' || '' }}-installer
           path: dist/*.exe
           if-no-files-found: error
 
@@ -112,7 +130,7 @@ jobs:
         if: inputs.standard != true
         uses: actions/upload-artifact@v6
         with:
-          name: Bettbox-windows-amd64-portable
+          name: Bettbox-windows-amd64${{ inputs.compatible == true && '-compatible' || '' }}-portable
           path: dist/*.zip
           if-no-files-found: error
 
@@ -127,6 +145,10 @@ jobs:
         with:
           submodules: recursive
           fetch-depth: 1
+
+      - name: Apply External Patches
+        shell: bash
+        run: bash .github/scripts/apply-patches.sh
 
       - name: Setup Rust (Android)
         uses: dtolnay/rust-toolchain@stable
@@ -161,6 +183,7 @@ jobs:
         run: |
           NDK_VERSION="28.2.13676358"
           yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;${NDK_VERSION}" >/dev/null 2>&1 || true
+          test -d "${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}"
           echo "ANDROID_NDK=${ANDROID_SDK_ROOT}/ndk/${NDK_VERSION}" >> "$GITHUB_ENV"
 
       - name: Setup Golang
@@ -173,20 +196,15 @@ jobs:
       - name: Setup Flutter
         uses: subosito/flutter-action@v2
         with:
-          flutter-version: '3.47.9'
+          flutter-version-file: '.fvmrc'
           channel: 'stable'
           cache: true
-
-      - name: Clean Gradle
-        run: |
-          cd android
-          flutter clean
 
       - name: Build Android APK (ARMv8)
         shell: bash
         run: |
           flutter pub get
-          dart run build_runner build
+          dart run build_runner build --delete-conflicting-outputs
           args=(setup.dart android --arch arm64)
           if [ "${{ inputs.standard }}" = "true" ]; then
             args+=(--standard)
