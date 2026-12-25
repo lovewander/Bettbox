@@ -1,4 +1,3 @@
-```yaml
 name: Build Windows & Android
 
 on:
@@ -200,4 +199,3 @@ jobs:
           name: Bettbox-android-arm64${{ inputs.standard == true && '-standard' || '' }}-apk
           path: dist/*.apk
           if-no-files-found: error
-```
