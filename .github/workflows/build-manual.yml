@@ -1,3 +1,4 @@
+```yaml
 name: Build Windows & Android
 
 on:
@@ -134,12 +135,20 @@ jobs:
           targets: aarch64-linux-android
 
       - name: Setup Keystore (Optional)
-        if: ${{ secrets.KEYSTORE != '' }}
+        env:
+          KEYSTORE: ${{ secrets.KEYSTORE }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          echo "${{ secrets.KEYSTORE }}" | base64 --decode > android/app/keystore.jks
-          echo "keyAlias=${{ secrets.KEY_ALIAS }}" >> android/local.properties
-          echo "storePassword=${{ secrets.STORE_PASSWORD }}" >> android/local.properties
-          echo "keyPassword=${{ secrets.KEY_PASSWORD }}" >> android/local.properties
+          if [ -z "$KEYSTORE" ]; then
+            echo "KEYSTORE is not set, skipping release keystore setup (fallback to debug signing)."
+            exit 0
+          fi
+          echo "$KEYSTORE" | base64 --decode > android/app/keystore.jks
+          echo "keyAlias=$KEY_ALIAS" >> android/local.properties
+          echo "storePassword=$STORE_PASSWORD" >> android/local.properties
+          echo "keyPassword=$KEY_PASSWORD" >> android/local.properties
 
       - name: Setup Java
         uses: actions/setup-java@v5
@@ -191,3 +200,4 @@ jobs:
           name: Bettbox-android-arm64${{ inputs.standard == true && '-standard' || '' }}-apk
           path: dist/*.apk
           if-no-files-found: error
+```
