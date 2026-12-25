@@ -1,7 +1,7 @@
 diff --git a/core/hub.go b/core/hub.go
 --- a/core/hub.go
 +++ b/core/hub.go
-@@ -377,23 +377,35 @@
+@@ -377,28 +377,41 @@
  		fn("core not initialized")
  		return
  	}
@@ -46,7 +46,13 @@ diff --git a/core/hub.go b/core/hub.go
  		selector, ok := adapterProxy.ProxyAdapter.(outboundgroup.SelectAble)
  		if !ok {
  			fn("Group is not selectable")
-@@ -704,7 +716,9 @@
+ 			return
+ 		}
++		var err error
+ 		if proxyName == "" {
+ 			selector.ForceSet(proxyName)
+ 		} else {
+@@ -704,7 +717,9 @@
  
  func handleUpdateExternalProvider(providerName string, fn func(value string)) {
  	go func() {
