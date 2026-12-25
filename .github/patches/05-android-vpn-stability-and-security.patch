@@ -1,0 +1,397 @@
+diff --git a/android/app/src/main/AndroidManifest.xml b/android/app/src/main/AndroidManifest.xml
+--- a/android/app/src/main/AndroidManifest.xml
++++ b/android/app/src/main/AndroidManifest.xml
+@@ -32,6 +32,7 @@
+ 
+     <application
+         android:name=".BettboxApplication"
++        android:allowBackup="false"
+         android:hardwareAccelerated="true"
+         android:icon="@mipmap/ic_launcher_light"
+         android:roundIcon="@mipmap/ic_launcher_round_light"
+diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/services/BettboxVpnService.kt b/android/app/src/main/kotlin/com/appshub/bettbox/services/BettboxVpnService.kt
+--- a/android/app/src/main/kotlin/com/appshub/bettbox/services/BettboxVpnService.kt
++++ b/android/app/src/main/kotlin/com/appshub/bettbox/services/BettboxVpnService.kt
+@@ -29,6 +29,8 @@
+ import com.appshub.bettbox.R
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
+ import kotlinx.coroutines.launch
+ 
+ internal sealed interface UnderlyingNetworkMode {
+@@ -55,6 +57,8 @@
+ 
+     @Volatile
+     private var hasStartedForeground = false
++
++    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+ 
+     private val underlyingLock = Any()
+     private var isVpnEstablished = false
+@@ -94,8 +98,10 @@
+                 if (GlobalState.currentRunState != RunState.START && !GlobalState.isSmartStopped) return
+                 lastNotificationText = null
+                 resetNotificationBuilder()
+-                CoroutineScope(Dispatchers.Main).launch {
+-                    startForeground()
++                serviceScope.launch {
++                    if (!isStopped) {
++                        startForeground()
++                    }
+                 }
+             }
+         }
+@@ -238,8 +244,10 @@
+             val speedInfo = intent.getStringExtra("speedInfo") ?: ""
+             isSpeedNotificationEnabled = true
+             if (!GlobalState.isSmartStopped && hasStartedForeground) {
+-                CoroutineScope(Dispatchers.Main).launch {
+-                    updateNotificationSpeed(profileName, speedInfo)
++                serviceScope.launch {
++                    if (!isStopped) {
++                        updateNotificationSpeed(profileName, speedInfo)
++                    }
+                 }
+             }
+         }
+@@ -315,18 +323,14 @@
+             .setStyle(null)
+             .build()
+ 
+-        val isFirstTime = !hasStartedForeground
+-        if (isFirstTime) {
+-            hasStartedForeground = true
+-        }
+-
+         val pendingProfile = pendingSpeedProfile
+         val pendingSpeed = pendingSpeedInfo
+-        if (!isSuspended && GlobalState.isSpeedNotificationEnabled && pendingProfile != null && pendingSpeed != null) {
++        if (hasStartedForeground && !isSuspended && GlobalState.isSpeedNotificationEnabled && pendingProfile != null && pendingSpeed != null) {
+             updateNotificationSpeed(pendingProfile, pendingSpeed)
+             return
+         }
+ 
++        hasStartedForeground = true
+         this.startForeground(notification, useSpecialType = !isSuspended)
+     }
+ 
+@@ -416,9 +420,10 @@
+     }
+ 
+     override fun onDestroy() {
++        serviceScope.cancel()
+         stop()
+         unlockReceiver?.let {
+-            unregisterReceiver(it)
++            runCatching { unregisterReceiver(it) }
+             unlockReceiver = null
+         }
+         fairMemoryHelper.unregister(this)
+diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.kt b/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.kt
+--- a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.kt
++++ b/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.kt
+@@ -372,7 +372,16 @@
+     fun handleStart(options: VpnOptions): Boolean {
+         registerNetworkCallback()
+         onUpdateNetwork()
+-        if (options.enable != this.options?.enable) {
++        if (this.options != null && options.enable != this.options?.enable) {
++            val previousService = this.bettBoxService
++            (previousService as? BettboxVpnService)?.clearEstablishedState()
++            previousService?.stop()
++            if (isBind) {
++                runCatching {
++                    BettboxApplication.getAppContext().unbindService(connection)
++                }
++                isBind = false
++            }
+             this.bettBoxService = null
+         }
+         this.options = options
+@@ -852,11 +861,15 @@
+ 
+         val canStart = GlobalState.runLock.withLock {
+             if (GlobalState.currentRunState != RunState.START) {
++                (bettBoxService as? BettboxVpnService)?.clearEstablishedState()
+                 bettBoxService?.stop()
+                 false
+             } else true
+         }
+-        if (!canStart) return false
++        if (!canStart) {
++            closeDetachedFd(fd)
++            return false
++        }
+ 
+         tunStartedAt = SystemClock.elapsedRealtime()
+         val tunStarted = com.appshub.bettbox.core.Core.startTun(
+@@ -865,6 +878,8 @@
+             resolverProcess = this@VpnPlugin::resolverProcess,
+         )
+         if (!tunStarted) {
++            (bettBoxService as? BettboxVpnService)?.clearEstablishedState()
++            bettBoxService?.stop()
+             ServicePlugin.appError("VpnPlugin", "Start TUN failed")
+             GlobalState.runLock.withLock { GlobalState.updateRunState(RunState.STOP) }
+             if (notifyOnFailure) {
+@@ -896,6 +911,16 @@
+             ServicePlugin.notifyRunStateChanged(RunState.START)
+         }
+         return started
++    }
++
++    private fun closeDetachedFd(fd: Int?) {
++        if (fd != null && fd > 0) {
++            runCatching {
++                android.os.ParcelFileDescriptor.adoptFd(fd).close()
++            }.onFailure {
++                android.util.Log.w("VpnPlugin", "closeDetachedFd error: ${it.message}")
++            }
++        }
+     }
+ 
+     private fun startStickyService() {
+@@ -978,14 +1003,15 @@
+         (serviceRef as? BettboxVpnService)?.clearEstablishedState()
+         serviceRef?.stop()
+ 
+-        runCatching {
++        try {
+             if (wasBound) {
+                 BettboxApplication.getAppContext().unbindService(connection)
+-                isBind = false
+-            }
++            }
++        } catch (e: Exception) {
++            android.util.Log.e("VpnPlugin", "unbindService error: ${e.message}")
++        } finally {
++            isBind = false
+             bettBoxService = null
+-        }.onFailure {
+-            android.util.Log.e("VpnPlugin", "unbindService error: ${it.message}")
+         }
+ 
+         val context = BettboxApplication.getAppContext()
+diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/AppPlugin.kt b/android/app/src/main/kotlin/com/appshub/bettbox/plugins/AppPlugin.kt
+--- a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/AppPlugin.kt
++++ b/android/app/src/main/kotlin/com/appshub/bettbox/plugins/AppPlugin.kt
+@@ -374,19 +374,29 @@
+         val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
+         params.setAppPackageName(context.packageName)
+         val sessionId = installer.createSession(params)
+-        installer.openSession(sessionId).use { session ->
+-            session.openWrite("base.apk", 0, file.length()).use { output ->
+-                file.inputStream().use { it.copyTo(output) }
+-                session.fsync(output)
+-            }
+-            val intent = Intent(context, InstallResultReceiver::class.java)
+-            val pendingIntent = PendingIntent.getBroadcast(
+-                context,
+-                sessionId,
+-                intent,
+-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+-            )
+-            session.commit(pendingIntent.intentSender)
++        try {
++            installer.openSession(sessionId).use { session ->
++                session.openWrite("base.apk", 0, file.length()).use { output ->
++                    file.inputStream().use { it.copyTo(output) }
++                    session.fsync(output)
++                }
++                val intent = Intent(context, InstallResultReceiver::class.java)
++                val flags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
++                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
++                } else {
++                    PendingIntent.FLAG_UPDATE_CURRENT
++                }
++                val pendingIntent = PendingIntent.getBroadcast(
++                    context,
++                    sessionId,
++                    intent,
++                    flags
++                )
++                session.commit(pendingIntent.intentSender)
++            }
++        } catch (e: Throwable) {
++            runCatching { installer.abandonSession(sessionId) }
++            throw e
+         }
+         return true
+     }
+@@ -686,10 +696,12 @@
+     }
+ 
+     private fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+-        if (!isActivityAttached) return false
+-        if (requestCode == VPN_PERMISSION_REQUEST_CODE && resultCode == FlutterActivity.RESULT_OK) {
+-            vpnCallBack?.invoke()
+-        } else if (requestCode == VPN_PERMISSION_REQUEST_CODE) {
++        if (!isActivityAttached || requestCode != VPN_PERMISSION_REQUEST_CODE) return false
++        val callback = vpnCallBack
++        vpnCallBack = null
++        if (resultCode == FlutterActivity.RESULT_OK) {
++            callback?.invoke()
++        } else {
+             ServicePlugin.notifyVpnStartFailed()
+         }
+         return true
+@@ -697,18 +709,20 @@
+ 
+     private fun onRequestPermissionsResultListener(requestCode: Int, permissions: Array<String>, grantResults: IntArray): Boolean {
+         if (!isActivityAttached) return false
+-        when (requestCode) {
++        return when (requestCode) {
+             NOTIFICATION_PERMISSION_REQUEST_CODE -> {
+                 isBlockNotification = true
+                 requestLocalNetworkPermission()
++                true
+             }
+             LOCAL_NETWORK_PERMISSION_REQUEST_CODE -> {
+                 isBlockLocalNetwork = true
+                 localNetworkResult?.success(grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED)
+                 localNetworkResult = null
+-            }
+-        }
+-        return true
++                true
++            }
++            else -> false
++        }
+     }
+ 
+     private fun isIgnoringBatteryOptimizations(): Boolean =
+diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/services/FairMemoryHelper.kt b/android/app/src/main/kotlin/com/appshub/bettbox/services/FairMemoryHelper.kt
+--- a/android/app/src/main/kotlin/com/appshub/bettbox/services/FairMemoryHelper.kt
++++ b/android/app/src/main/kotlin/com/appshub/bettbox/services/FairMemoryHelper.kt
+@@ -39,20 +39,24 @@
+         handler = Handler(thread.looper)
+         receiver = object : BroadcastReceiver() {
+             override fun onReceive(context: Context?, intent: Intent?) {
+-                val action = intent?.action ?: return
+-                if (action != ACTION_TRIM && action != ACTION_KILL) return
+-                val bundle = intent.getBundleExtra(KEY_COMMON) ?: return
+-                val notifyType = bundle.getInt(KEY_NOTIFY_TYPE)
+-                val notifyId = bundle.getInt(KEY_NOTIFY_ID)
+-                val callback = bundle.getBinder(KEY_CALLBACK) ?: return
++                runCatching {
++                    val action = intent?.action ?: return
++                    if (action != ACTION_TRIM && action != ACTION_KILL) return
++                    val bundle = intent.getBundleExtra(KEY_COMMON) ?: return
++                    val notifyType = bundle.getInt(KEY_NOTIFY_TYPE)
++                    val notifyId = bundle.getInt(KEY_NOTIFY_ID)
++                    val callback = bundle.getBinder(KEY_CALLBACK) ?: return
+ 
+-                Log.d(tag, "Received Fair Memory action: $action, notifyType: $notifyType, notifyId: $notifyId")
++                    Log.d(tag, "Received Fair Memory action: $action, notifyType: $notifyType, notifyId: $notifyId")
+ 
+-                when (action) {
+-                    ACTION_TRIM -> onTrim()
+-                    ACTION_KILL -> onKill()
++                    when (action) {
++                        ACTION_TRIM -> onTrim()
++                        ACTION_KILL -> onKill()
++                    }
++                    reply(notifyType, notifyId, 0, callback)
++                }.onFailure { e ->
++                    Log.w(tag, "Ignored malformed Fair Memory broadcast: ${e.message}")
+                 }
+-                reply(notifyType, notifyId, 0, callback)
+             }
+         }
+         val filter = IntentFilter().apply {
+@@ -85,7 +89,6 @@
+             data.writeInt(result)
+             data.writeBundle(Bundle())
+             callback.transact(TRANSACTION_EXCEPTION_REPLY, data, reply, IBinder.FLAG_ONEWAY)
+-            reply.readException()
+         } catch (e: Exception) {
+             Log.e(tag, "reply failed.", e)
+         } finally {
+diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/MainActivity.kt b/android/app/src/main/kotlin/com/appshub/bettbox/MainActivity.kt
+--- a/android/app/src/main/kotlin/com/appshub/bettbox/MainActivity.kt
++++ b/android/app/src/main/kotlin/com/appshub/bettbox/MainActivity.kt
+@@ -111,9 +111,12 @@
+         GlobalState.flutterEngine = flutterEngine
+     }
+ 
++    private var hapticsChannel: MethodChannel? = null
++
+     private fun setupHapticsChannel(flutterEngine: FlutterEngine) {
+-        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "code_forge/haptics")
+-            .setMethodCallHandler { call, result ->
++        hapticsChannel?.setMethodCallHandler(null)
++        hapticsChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "code_forge/haptics").apply {
++            setMethodCallHandler { call, result ->
+                 val decorView = window?.decorView
+                 if (decorView == null) {
+                     result.notImplemented()
+@@ -137,6 +140,7 @@
+                     else -> result.notImplemented()
+                 }
+             }
++        }
+     }
+ 
+     override fun shouldDestroyEngineWithHost(): Boolean = false
+@@ -165,6 +169,8 @@
+     }
+ 
+     override fun onDestroy() {
++        hapticsChannel?.setMethodCallHandler(null)
++        hapticsChannel = null
+         super.onDestroy()
+     }
+ }
+diff --git a/android/core/src/main/cpp/jni_helper.cpp b/android/core/src/main/cpp/jni_helper.cpp
+--- a/android/core/src/main/cpp/jni_helper.cpp
++++ b/android/core/src/main/cpp/jni_helper.cpp
+@@ -27,15 +27,24 @@
+         return strdup("");
+     }
+     const auto array = reinterpret_cast<jbyteArray>(env->CallObjectMethod(str, m_get_bytes));
+-    if (array == nullptr) {
++    if (jni_catch_exception(env) || array == nullptr) {
++        if (array != nullptr) {
++            env->DeleteLocalRef(array);
++        }
+         return strdup("");
+     }
+     const int length = env->GetArrayLength(array);
+     const auto content = static_cast<char *>(malloc(length + 1));
+     if (content == nullptr) {
++        env->DeleteLocalRef(array);
+         return strdup("");
+     }
+     env->GetByteArrayRegion(array, 0, length, reinterpret_cast<jbyte *>(content));
++    env->DeleteLocalRef(array);
++    if (jni_catch_exception(env)) {
++        free(content);
++        return strdup("");
++    }
+     content[length] = 0;
+     return content;
+ }
+@@ -46,11 +55,19 @@
+     }
+     const auto length = static_cast<int>(strlen(str));
+     const auto array = env->NewByteArray(length);
+-    if (array == nullptr) {
++    if (jni_catch_exception(env) || array == nullptr) {
++        if (array != nullptr) {
++            env->DeleteLocalRef(array);
++        }
+         return env->NewStringUTF("");
+     }
+     env->SetByteArrayRegion(array, 0, length, reinterpret_cast<const jbyte *>(str));
+-    return reinterpret_cast<jstring>(env->NewObject(c_string, m_new_string, array));
++    const auto result = reinterpret_cast<jstring>(env->NewObject(c_string, m_new_string, array));
++    env->DeleteLocalRef(array);
++    if (jni_catch_exception(env) || result == nullptr) {
++        return env->NewStringUTF("");
++    }
++    return result;
+ }
+ 
+ int jni_catch_exception(JNIEnv *env) {

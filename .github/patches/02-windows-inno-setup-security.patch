@@ -1,0 +1,123 @@
+diff --git a/windows/packaging/exe/inno_setup.iss b/windows/packaging/exe/inno_setup.iss
+--- a/windows/packaging/exe/inno_setup.iss
++++ b/windows/packaging/exe/inno_setup.iss
+@@ -25,12 +25,16 @@
+ [Code]
+ var
+   ShouldCleanUserData: Boolean;
++  HelperDisabledForUpgrade: Boolean;
++
++function BCryptGenRandom(hAlgorithm: LongWord; var pbBuffer: LongWord; cbBuffer: LongWord; dwFlags: LongWord): Integer;
++  external 'BCryptGenRandom@bcrypt.dll stdcall delayload';
+ 
+ function IsProcessRunning(ProcessName: String): Boolean;
+ var
+   ResultCode: Integer;
+ begin
+-  Exec('cmd.exe', '/c tasklist /fi "imagename eq ' + ProcessName + '" 2>nul | find /i "' + ProcessName + '" >nul', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
++  Exec('cmd.exe', '/c tasklist /nh /fo csv /fi "imagename eq ' + ProcessName + '" 2>nul | find /i "' + ProcessName + '" >nul', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+   Result := (ResultCode = 0);
+ end;
+ 
+@@ -59,6 +63,8 @@
+ 
+   if IsProcessRunning('{{HELPER_EXECUTABLE_NAME}}') then
+   begin
++    if not IsUninstall then
++      HelperDisabledForUpgrade := True;
+     Exec('sc', 'config {{HELPER_SERVICE_NAME}} start= disabled', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+     Exec('sc', 'stop {{HELPER_SERVICE_NAME}}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+ 
+@@ -133,16 +139,36 @@
+   Result := WizardSilent and (ExpandConstant('{param:relaunch|0}') = '1');
+ end;
+ 
++function IsValidHexKey(Key: String): Boolean;
++var
++  i: Integer;
++begin
++  Result := Length(Key) = 64;
++  if not Result then Exit;
++  for i := 1 to 64 do
++  begin
++    if Pos(Copy(Key, i, 1), '0123456789abcdefABCDEF') = 0 then
++    begin
++      Result := False;
++      Exit;
++    end;
++  end;
++end;
++
+ function GenerateAuthKey: String;
+ var
+   i: Integer;
+   HexChars: String;
++  RandomVal: LongWord;
+ begin
+   HexChars := '0123456789abcdef';
+   Result := '';
+-  for i := 1 to 64 do
+-  begin
+-    Result := Result + Copy(HexChars, Random(16) + 1, 1);
++  for i := 1 to 32 do
++  begin
++    RandomVal := 0;
++    if BCryptGenRandom(0, RandomVal, 1, $00000002) <> 0 then
++      RandomVal := Random(256);
++    Result := Result + Copy(HexChars, ((RandomVal shr 4) and $0F) + 1, 1) + Copy(HexChars, (RandomVal and $0F) + 1, 1);
+   end;
+ end;
+ 
+@@ -169,11 +195,12 @@
+   HelperPath := ExpandConstant('{app}\{{HELPER_EXECUTABLE_NAME}}');
+   
+   Exec('sc', 'stop ' + ServiceName, '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+-  Exec('sc', 'config ' + ServiceName + ' binPath= "' + HelperPath + '" start= auto', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
++  Exec('sc', 'config ' + ServiceName + ' binPath= "\"' + HelperPath + '\"" start= auto', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+   if ResultCode <> 0 then
+   begin
+-    Exec('sc', 'create ' + ServiceName + ' binPath= "' + HelperPath + '" start= auto', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+-  end;
++    Exec('sc', 'create ' + ServiceName + ' binPath= "\"' + HelperPath + '\"" start= auto', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
++  end;
++  HelperDisabledForUpgrade := False;
+ 
+   AuthKey := '';
+   if RegQueryMultiStringValue(HKEY_LOCAL_MACHINE, 'SYSTEM\CurrentControlSet\Services\' + ServiceName, 'Environment', ExistingEnv) then
+@@ -185,7 +212,7 @@
+     end;
+   end;
+ 
+-  if Length(AuthKey) <> 64 then
++  if not IsValidHexKey(AuthKey) then
+   begin
+     AuthKey := GenerateAuthKey;
+   end;
+@@ -232,7 +259,7 @@
+   
+   for i := 0 to GetArrayLength(TaskNames)-1 do
+   begin
+-    Exec('schtasks', '/Delete /TN ' + TaskNames[i] + ' /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
++    Exec('schtasks', '/Delete /TN "' + TaskNames[i] + '" /F', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+   end;
+ end;
+ 
+@@ -310,6 +337,18 @@
+   if CurStep = ssPostInstall then
+   begin
+     RegisterHelperService;
++  end;
++end;
++
++procedure DeinitializeSetup();
++var
++  ResultCode: Integer;
++begin
++  if HelperDisabledForUpgrade then
++  begin
++    Exec('sc', 'config {{HELPER_SERVICE_NAME}} start= auto', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
++    Exec('sc', 'start {{HELPER_SERVICE_NAME}}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
++    HelperDisabledForUpgrade := False;
+   end;
+ end;
+ 

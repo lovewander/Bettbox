@@ -1,0 +1,344 @@
+diff --git a/services/helper/Cargo.toml b/services/helper/Cargo.toml
+--- a/services/helper/Cargo.toml
++++ b/services/helper/Cargo.toml
+@@ -15,7 +15,6 @@
+ serde_json = "1.0"
+ once_cell = "1.20.2"
+ sha2 = "0.10.8"
+-fs2 = "0.4"
+ hmac = "0.12"
+ hex = "0.4"
+ 
+diff --git a/services/helper/src/ops.rs b/services/helper/src/ops.rs
+--- a/services/helper/src/ops.rs
++++ b/services/helper/src/ops.rs
+@@ -2,13 +2,14 @@
+     use once_cell::sync::Lazy;
+     use serde::{Deserialize, Serialize};
+     use sha2::{Digest, Sha256};
+-    use std::fs::{File, Metadata, OpenOptions};
++    use std::fs::{File, OpenOptions};
+     use std::io::{BufRead, BufReader, Error, Read};
++    use std::path::{Path, PathBuf};
+     use std::process::{Command, Stdio};
+     use std::sync::atomic::{AtomicBool, Ordering};
+     use std::sync::{Arc, Mutex};
+     use std::thread;
+-    use std::time::{Duration, UNIX_EPOCH};
++    use std::time::Duration;
+ 
+     use super::logs::log_message;
+ 
+@@ -19,14 +20,6 @@
+         pub path: String,
+         pub arg: String,
+         pub home_dir: Option<String>,
+-    }
+-
+-    #[derive(Debug, Clone)]
+-    struct CachedFileHash {
+-        path: String,
+-        size: u64,
+-        modified_nanos: u128,
+-        hash: String,
+     }
+ 
+     #[cfg(windows)]
+@@ -83,14 +76,64 @@
+ 
+     static PROCESS: Lazy<Arc<Mutex<Option<ManagedProcess>>>> =
+         Lazy::new(|| Arc::new(Mutex::new(None)));
+-    static FILE_HASH_CACHE: Lazy<Arc<Mutex<Option<CachedFileHash>>>> =
+-        Lazy::new(|| Arc::new(Mutex::new(None)));
++
++    fn strip_verbatim_prefix(path: &Path) -> PathBuf {
++        #[cfg(windows)]
++        {
++            if let Some(s) = path.to_str() {
++                if let Some(stripped) = s.strip_prefix(r"\?") {
++                    return PathBuf::from(stripped);
++                }
++            }
++        }
++        path.to_path_buf()
++    }
++
++    fn resolve_trusted_core_path(requested_path: &str) -> Result<PathBuf, String> {
++        validate_absolute_path(requested_path)?;
++        let helper_exe = std::env::current_exe()
++            .map_err(|e| format!("Failed to resolve helper path: {}", e))?;
++        let helper_dir = helper_exe
++            .parent()
++            .ok_or_else(|| "Failed to resolve helper directory".to_string())?;
++        let expected_name = if is_dev_mode() {
++            "BettboxDevCore.exe"
++        } else {
++            "BettboxCore.exe"
++        };
++        let expected_path = std::fs::canonicalize(helper_dir.join(expected_name))
++            .map_err(|e| format!("Failed to canonicalize expected core path: {}", e))?;
++        let requested_canon = std::fs::canonicalize(requested_path)
++            .map_err(|e| format!("Failed to canonicalize requested core path: {}", e))?;
++        if !requested_canon
++            .as_os_str()
++            .eq_ignore_ascii_case(expected_path.as_os_str())
++        {
++            return Err("Core path must match the trusted installation binary".to_string());
++        }
++        Ok(strip_verbatim_prefix(&expected_path))
++    }
++
++    fn open_core_readonly_shared(path: &Path) -> Result<File, Error> {
++        let mut opts = OpenOptions::new();
++        opts.read(true);
++        #[cfg(windows)]
++        {
++            use std::os::windows::fs::OpenOptionsExt;
++            const FILE_SHARE_READ: u32 = 0x0000_0001;
++            opts.share_mode(FILE_SHARE_READ);
++        }
++        opts.open(path)
++    }
+ 
+     pub fn start_core(start_params: StartParams) -> String {
+-        if let Err(e) = validate_absolute_path(&start_params.path) {
+-            log_message(e.clone());
+-            return e;
+-        }
++        let trusted_path = match resolve_trusted_core_path(&start_params.path) {
++            Ok(p) => p,
++            Err(e) => {
++                log_message(e.clone());
++                return e;
++            }
++        };
+         if start_params.arg.parse::<u16>().is_err()
+             && validate_absolute_path(&start_params.arg).is_err()
+         {
+@@ -108,7 +151,9 @@
+             return e;
+         }
+ 
+-        let file = match OpenOptions::new().read(true).open(&start_params.path) {
++        // Keep the FILE_SHARE_READ handle open across hashing and spawn() so
++        // no writer or renamer can swap the binary (eliminates TOCTOU).
++        let file = match open_core_readonly_shared(&trusted_path) {
+             Ok(f) => f,
+             Err(e) => {
+                 let msg = format!("Failed to open file: {}", e);
+@@ -117,16 +162,9 @@
+             }
+         };
+ 
+-        if let Err(e) = file.lock_shared() {
+-            let msg = format!("Failed to lock file: {}", e);
+-            log_message(msg.clone());
+-            return msg;
+-        }
+-
+-        let sha256 = match sha256_file_with_lock(&file, &start_params.path) {
++        let sha256 = match sha256_file(&file) {
+             Ok(hash) => hash,
+             Err(e) => {
+-                let _ = file.unlock();
+                 let msg = format!("Failed to calculate SHA256: {}", e);
+                 log_message(msg.clone());
+                 return msg;
+@@ -134,29 +172,34 @@
+         };
+ 
+         if sha256 != env!("TOKEN") {
+-            let _ = file.unlock();
+             let msg = format!("The SHA256 hash of the program requesting execution is: {}. The helper program only allows execution of applications with the SHA256 hash: {}.", sha256, env!("TOKEN"));
+             log_message(msg.clone());
+             return msg;
+         }
+ 
+-        let _ = file.unlock();
+-        drop(file);
+-
+-        stop_core();
+         let mut process = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
+-
+-        let mut command = Command::new(&start_params.path);
++        stop_core_locked(&mut process);
++
++        let mut command = Command::new(&trusted_path);
+         command.stderr(Stdio::piped()).arg(&start_params.arg);
+ 
+         if let Some(home_dir) = &start_params.home_dir {
+             command.env("SAFE_PATHS", home_dir);
+         }
+ 
+-        match command.spawn() {
++        let spawn_result = command.spawn();
++        drop(file);
++
++        match spawn_result {
+             Ok(child) => {
+                 #[cfg(windows)]
+-                let job = CoreJob::bind(&child).ok();
++                let job = match CoreJob::bind(&child) {
++                    Ok(job) => Some(job),
++                    Err(e) => {
++                        log_message(format!("Failed to bind core to job object: {}", e));
++                        None
++                    }
++                };
+                 *process = Some(ManagedProcess {
+                     child,
+                     #[cfg(windows)]
+@@ -235,7 +278,7 @@
+     }
+ 
+     pub fn is_dev_mode() -> bool {
+-        should_exit_service_when_core_exits()
++        current_exe_name_contains_dev()
+     }
+ 
+     fn should_exit_service_when_core_exits() -> bool {
+@@ -262,7 +305,10 @@
+     }
+ 
+     fn validate_absolute_path(path: &str) -> Result<(), String> {
+-        let path = std::path::Path::new(path);
++        if path.starts_with(r"\\") {
++            return Err("UNC paths are not allowed".to_string());
++        }
++        let path = Path::new(path);
+         if !path.is_absolute() {
+             return Err("path must be absolute".to_string());
+         }
+@@ -275,40 +321,20 @@
+         Ok(())
+     }
+ 
+-    pub fn stop_core() -> String {
+-        let mut process = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
++    fn stop_core_locked(process: &mut Option<ManagedProcess>) {
+         if let Some(mut managed) = process.take() {
+             let _ = managed.child.kill();
+             let _ = managed.child.wait();
+         }
+-        *process = None;
++    }
++
++    pub fn stop_core() -> String {
++        let mut process = PROCESS.lock().unwrap_or_else(|e| e.into_inner());
++        stop_core_locked(&mut process);
+         "".to_string()
+     }
+ 
+-    fn metadata_signature(metadata: &Metadata) -> Result<(u64, u128), Error> {
+-        let modified_nanos = metadata
+-            .modified()?
+-            .duration_since(UNIX_EPOCH)
+-            .unwrap_or_default()
+-            .as_nanos();
+-        Ok((metadata.len(), modified_nanos))
+-    }
+-
+-    fn sha256_file_with_lock(file: &File, path: &str) -> Result<String, Error> {
+-        let metadata = file.metadata()?;
+-        let (size, modified_nanos) = metadata_signature(&metadata)?;
+-
+-        if let Ok(cache_guard) = FILE_HASH_CACHE.lock() {
+-            if let Some(cache) = cache_guard.as_ref() {
+-                if cache.path == path
+-                    && cache.size == size
+-                    && cache.modified_nanos == modified_nanos
+-                {
+-                    return Ok(cache.hash.clone());
+-                }
+-            }
+-        }
+-
++    fn sha256_file(file: &File) -> Result<String, Error> {
+         let mut hasher = Sha256::new();
+         let mut buffer = [0; HASH_BUFFER_SIZE];
+         let mut reader = BufReader::new(file);
+@@ -321,16 +347,7 @@
+             hasher.update(&buffer[..bytes_read]);
+         }
+ 
+-        let hash = format!("{:x}", hasher.finalize());
+-        if let Ok(mut cache_guard) = FILE_HASH_CACHE.lock() {
+-            *cache_guard = Some(CachedFileHash {
+-                path: path.to_string(),
+-                size,
+-                modified_nanos,
+-                hash: hash.clone(),
+-            });
+-        }
+-        Ok(hash)
++        Ok(format!("{:x}", hasher.finalize()))
+     }
+ }
+ 
+diff --git a/services/helper/src/ipc.rs b/services/helper/src/ipc.rs
+--- a/services/helper/src/ipc.rs
++++ b/services/helper/src/ipc.rs
+@@ -52,9 +52,10 @@
+             crate::ops::logs::log_message("Rejected unauthorized pipe client process".to_string());
+             return Ok(());
+         }
+-        if let Some(request) = read_frame(pipe).await? {
++        const IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
++        if let Some(request) = tokio::time::timeout(IO_TIMEOUT, read_frame(pipe)).await?? {
+             let response = rpc::handle_payload(&request).await;
+-            write_frame(pipe, &response).await?;
++            tokio::time::timeout(IO_TIMEOUT, write_frame(pipe, &response)).await??;
+         }
+         Ok(())
+     }
+diff --git a/services/helper/src/rpc.rs b/services/helper/src/rpc.rs
+--- a/services/helper/src/rpc.rs
++++ b/services/helper/src/rpc.rs
+@@ -239,12 +239,17 @@
+ 
+     fn encode(&self) -> String {
+         serde_json::to_string(self).unwrap_or_else(|e| {
+-            format!(
+-                r#"{{"version":{},"id":"{}","ok":false,"data":null,"error":{{"code":"ENCODE_ERROR","message":"{}"}}}}"#,
+-                PROTOCOL_VERSION,
+-                self.id,
+-                e
+-            )
++            serde_json::json!({
++                "version": PROTOCOL_VERSION,
++                "id": self.id,
++                "ok": false,
++                "data": null,
++                "error": {
++                    "code": "ENCODE_ERROR",
++                    "message": e.to_string(),
++                }
++            })
++            .to_string()
+         })
+     }
+ }
+diff --git a/services/helper/src/service/windows.rs b/services/helper/src/service/windows.rs
+--- a/services/helper/src/service/windows.rs
++++ b/services/helper/src/service/windows.rs
+@@ -51,7 +51,19 @@
+                 } else {
+                     "bettbox_helper_error.log"
+                 };
+-                let log_path = std::env::temp_dir().join(log_name);
++                let log_dir = std::env::var_os("ProgramData")
++                    .map(std::path::PathBuf::from)
++                    .map(|p| p.join("Bettbox").join("logs"))
++                    .or_else(|| {
++                        std::env::current_exe()
++                            .ok()
++                            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
++                    });
++                let Some(log_dir) = log_dir else {
++                    return;
++                };
++                let _ = std::fs::create_dir_all(&log_dir);
++                let log_path = log_dir.join(log_name);
+                 let ts = std::time::SystemTime::now()
+                     .duration_since(std::time::UNIX_EPOCH)
+                     .map(|d| d.as_secs())
