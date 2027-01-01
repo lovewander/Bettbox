@@ -5,7 +5,7 @@
 - **构建时自动生效**：`.github/workflows/build-manual.yml` 在编译前自动执行 `bash .github/scripts/apply-patches.sh` 按编号顺序应用全部 `.patch`。
 - **下次 Sync 后复查指南**：如果上游已合入某项修复（导致该 `.patch` 冲突或提示已应用），直接删除对应 `.patch` 文件或对应文件段，并更新本索引表即可。
 
-**当前基准上游提交**：`746c160`（基于 `appshubcc/Bettbox` `Release v1.20.7` `1a03396`）
+**当前基准上游提交**：`02cae5a`（含上游 `629c84a` Expose bundle members to scripts，基准 `v1.20.7`）
 
 ---
 
@@ -21,6 +21,7 @@
 | 06 | `06-flutter-dart-bugs-and-security.patch` | `lib/common/system/windows.dart`<br>`lib/common/system.dart`<br>`lib/controller.dart`<br>`lib/common/scroll.dart`<br>`lib/common/smooth_scroll.dart`<br>`lib/manager/android_manager.dart`<br>`lib/common/updater.dart`<br>`lib/controller/app_update.dart`<br>`lib/common/media_unlock_checker.dart`<br>`lib/common/media_unlock_checker/cn.dart`<br>`lib/views/profiles/edit_profile.dart`<br>`lib/common/future.dart` | High / Medium | *(`v1.20.7` 已移除上游已修复的 `smart_auto_stop_manager.dart`)*<br>1. `windows.dart`：`binPath` 双引号转义、`schtasks` 参数加引号与 XML 转义；<br>2. `system.dart`：macOS `osascript` 改用 `on run argv` 防注入、`_isSetuidRootOwned` 精确校验 setuid 位；<br>3. `controller.dart`：修复 macOS/Linux 首次 TUN 授权后 `_fastStart()` 不启动代理；<br>4. `scroll.dart` / `smooth_scroll.dart`：`ReverseScrollPosition` 增加 `_disposed` 检查、`_tick` 无效状态停 Ticker；<br>5. `android_manager.dart`：`dispose` 取消 `debouncer`、去重 `initProvider` 监听、检查 `box.attached`；<br>6. `updater.dart` / `app_update.dart`：桌面更新目录移至 `homeDirPath/update`、`.sha256` sidecar 离线复核、防重入锁、弹窗后重读状态、清理 macOS 临时挂载目录、校验 `chmod`、移除 `rpm --force`；<br>7. `cn.dart` 改用 `Random()`；`edit_profile.dart` 补 `mounted`；`future.dart` 仅在原 `future` 完成时取消 `Timer`。 | 上述 Dart 文件对应安全与生命周期问题均已修复。 |
 | 07 | `07-windows-linux-native-misc.patch` | `windows/CMakeLists.txt`<br>`windows/runner/flutter_window.cpp`<br>`linux/my_application.cc` | Low / Bug | 1. `CMakeLists.txt` 删除重复的 `BettboxCore.exe` `install` 规则；<br>2. `flutter_window.cpp` `WM_FONTCHANGE` 分支补 `flutter_controller_` 判空；<br>3. `linux/my_application.cc` 适配本仓库 `ExternalControl` 的 `control.token` 鉴权。 | 上游已删除重复 install 与补判空；`my_application.cc` 需随本仓库 `external_control.dart` Token 机制保留。 |
 | 08 | `08-v1207-fixes.patch` | `core/Clash.Meta/component/profile/cachefile/patch_open.go`<br>`core/Clash.Meta/hub/route/{connections,server,local_client}.go`<br>`core/Clash.Meta/listener/listener.go`<br>`core/Clash.Meta/component/profile/cachefile/patch_fakeip_batch.go`<br>`core/{hub.go,tun/ipv6.go,profile/nodes.go,profile/patch.go}`<br>`android/.../{SmartAutoStop.kt,ColdStart.kt,HomeWidgetRenderer.kt}`<br>`windows/runner/win32_window.cpp`<br>`lib/{controller/profiles.dart,common/request.dart,clash/core.dart,common/managed_script.dart,common/rule_text.dart,common/window.dart,clash/message.dart}` | High / Medium | `v1.20.7` 增量审计修复包：<br>1. `patch_open.go`：修复 `options == nil` 误删健康库，改为单次同步递归校验（消除子 goroutine `tx.Check()` 无法 `recover()` 崩溃 + 减少一次全库扫描）；<br>2. `connections.go`：限制 `/connections?interval=` 下限为 `100ms` 防 DoS；<br>3. `route/server.go`：`traffic`/`memory`/`getLogs` WebSocket 补 `defer wsConn.Close()` 防 FD 泄漏；`local_client.go` `Subscribe` 补 `recover()`；<br>4. `listener.go`：`GetPorts()` 加对应互斥锁防竞态与 Nil 解引用；<br>5. `patch_fakeip_batch.go`：`putAllocation` 补空值校验；`hub.go` 清零 `blockedMixedPort` 并守卫 `onInterfaceChange`；`ipv6.go` 判空 `onInterfaceChange`；`nodes.go` 转义 `exclude-filter` 反引号；`patch.go` `referencedGroups` 补扫 `GlobalRules`/`SharedRules`；<br>6. Android：`SmartAutoStop.kt` 修复蜂窝网络 `overrideNetwork` 恒空 Bug；`ColdStart.kt` 将 `vpnOptions()` 移出主线程；`HomeWidgetRenderer.kt` 兜底 `0L` 透明色；<br>7. Windows `win32_window.cpp`：隔离 dev/prod `kActivateMessage` 并判空 `!= 0`、`WM_POWERBROADCAST` 传入真实客户区尺寸而非 `0`；<br>8. Flutter：二维码导入 `.trim()` 并拦截 `file://`；`_withDirectDio` 补超时与 `port <= 0` 检查；`core.dart` 工具代理计数移入锁内；`managed_script.dart` 过滤 `custom.supported`；`rule_text.dart` 选项大小写不敏感与修复尾逗号+注释正则；`window.dart` 防 `scaleFactor==0`/`width<=0` 产生 `NaN`；`message.dart` 安全类型转换。 | 上述 `v1.20.7` 对应文件缺陷已由上游合入修复。 |
+| 09 | `09-script-context-fixes.patch` | `lib/models/profile.dart`<br>`plugins/code_forge/rust/src/script/mod.rs` | Low / Bug | `629c84a`（`BettboxContext`）增量边界修复：<br>1. `profile.dart`：`scriptContext()` 先解析有效成员列表再以 `resolved.isNotEmpty` 判定 `isAggregation`，避免未导入 `pending-*` 或已删除成员导致 `{"isAggregation":true,"members":[]}`；<br>2. `script/mod.rs`：`evaluate()` 注入 `customOptions` 前补齐 `__custom` 与 `ruleOptionsEnable` 非空对象类型校验（与同文件 `EXTRACT_OPTIONS` 保持一致），防第三方脚本将 `ruleOptionsEnable` 置为 `null` 或非对象时抛 `TypeError`。 | `profile.dart` 使用解析后的成员列表判定 `isAggregation`，且 `script/mod.rs` 在 `evaluate()` 中同时校验 `__custom` 与 `ruleOptionsEnable` 为非空对象。 |
 
 ---
 
@@ -32,7 +33,7 @@
 
 ## 说明：仍保留在 Fork 自身源码中的早期自定义修复
 
-以下 5 项已在早期直接提交于本仓库 `main`（在 `v1.20.7` sync 后均核验完好）：
+以下 5 项已在早期直接提交于本仓库 `main`（在 `02cae5a` sync 后均核验完好）：
 1. `lib/common/path.dart`：`controlTokenFilePath`
 2. `lib/common/external_control.dart`：桌面外部控制随机 Token 鉴权与单行长度限制
 3. `core/server.go`：`connMu` 锁保护与去除 `panic`

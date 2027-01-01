@@ -475,7 +475,7 @@ diff --git a/lib/clash/core.dart b/lib/clash/core.dart
 diff --git a/lib/common/managed_script.dart b/lib/common/managed_script.dart
 --- a/lib/common/managed_script.dart
 +++ b/lib/common/managed_script.dart
-@@ -578,7 +578,8 @@
+@@ -579,7 +579,8 @@
                    'tag': match.group(2),
                    if (index?.chinaDns(key) == true) 'cn': true,
                  }
