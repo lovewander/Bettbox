@@ -1,0 +1,42 @@
+diff --git a/lib/models/profile.dart b/lib/models/profile.dart
+--- a/lib/models/profile.dart
++++ b/lib/models/profile.dart
+@@ -237,9 +237,8 @@
+     ];
+   }
+ 
+-  String scriptContext(List<BundleMember> members) => json.encode({
+-    'isAggregation': members.isNotEmpty,
+-    'members': [
++  String scriptContext(List<BundleMember> members) {
++    final resolved = [
+       for (final member in members)
+         if (getProfile(member.id) case final profile?)
+           {
+@@ -247,8 +246,12 @@
+             'name': profile.label ?? profile.id,
+             'prefix': member.prefix ?? '',
+           },
+-    ],
+-  });
++    ];
++    return json.encode({
++      'isAggregation': resolved.isNotEmpty,
++      'members': resolved,
++    });
++  }
+ 
+   bool hasAddedOrChanged(List<Profile> previous) {
+     return any((profile) {
+diff --git a/plugins/code_forge/rust/src/script/mod.rs b/plugins/code_forge/rust/src/script/mod.rs
+--- a/plugins/code_forge/rust/src/script/mod.rs
++++ b/plugins/code_forge/rust/src/script/mod.rs
+@@ -240,7 +240,7 @@
+             None => Value::new_null(ctx.clone()),
+         };
+         let source = format!(
+-            "(function(__config, __custom, __profileName) {{ {script}\n;if (__custom && typeof ruleOptionsEnable !== 'undefined') Object.keys(__custom).forEach((__key) => {{ if (Object.prototype.hasOwnProperty.call(ruleOptionsEnable, __key)) ruleOptionsEnable[__key] = __custom[__key]; }});\nreturn {ENTRY}(__config, __profileName); }})"
++            "(function(__config, __custom, __profileName) {{ {script}\n;if (__custom && typeof __custom === 'object' && !Array.isArray(__custom) && typeof ruleOptionsEnable !== 'undefined' && ruleOptionsEnable && typeof ruleOptionsEnable === 'object') Object.keys(__custom).forEach((__key) => {{ if (Object.prototype.hasOwnProperty.call(ruleOptionsEnable, __key)) ruleOptionsEnable[__key] = __custom[__key]; }});\nreturn {ENTRY}(__config, __profileName); }})"
+         );
+         let entry: Function = ctx
+             .eval_with_options(source, sloppy())
