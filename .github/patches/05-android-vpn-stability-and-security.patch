@@ -92,7 +92,31 @@ diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/services/BettboxVpn
 diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.kt b/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.kt
 --- a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.kt
 +++ b/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.kt
-@@ -372,7 +372,16 @@
+@@ -117,10 +117,10 @@
+             isBind = false
+             isBinding.set(false)
+             bettBoxService = null
+-            if (GlobalState.currentRunState == RunState.START) {
++            if (GlobalState.currentRunState == RunState.START || GlobalState.currentRunState == RunState.PENDING) {
+                 ServicePlugin.appWarn("VpnPlugin", "Service disconnected while running")
+                 GlobalState.updateRunState(RunState.STOP)
+-                ServicePlugin.notifyVpnStartFailed()
++                handleStartFailed()
+                 ServicePlugin.notifyRunStateChanged(RunState.STOP)
+             }
+         }
+@@ -376,10 +376,27 @@
+         }
+     }
+ 
++    fun getCellularKey(): String = runCatching {
++        val cm = connectivity ?: return ""
++        val network = getDefaultPhysicalUpstreamNetwork() ?: return ""
++        val caps = cm.getNetworkCapabilities(network) ?: return ""
++        if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return ""
++        getCellularOperator(caps)
++    }.getOrDefault("")
++
      fun handleStart(options: VpnOptions): Boolean {
          registerNetworkCallback()
          onUpdateNetwork()
@@ -110,7 +134,48 @@ diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.k
              this.bettBoxService = null
          }
          this.options = options
-@@ -852,11 +861,15 @@
+@@ -515,6 +532,7 @@
+         override fun onLost(network: Network) {
+             if (network == defaultNetwork) defaultNetwork = null
+             syncUnderlyingNetworks(lostNetwork = network)
++            SmartAutoStop.check(defaultChanged = false)
+         }
+     }
+ 
+@@ -579,7 +597,10 @@
+             isPhysicalInternetCapabilities(connectivity?.getNetworkCapabilities(it))
+         }
+         syncUnderlyingNetworks(availableNetwork = physicalAvailable)
+-        if (!changed) return
++        if (!changed) {
++            SmartAutoStop.check(defaultChanged = false)
++            return
++        }
+ 
+         defaultNetworkChangedAt = SystemClock.elapsedRealtime()
+         ServicePlugin.notifyNetworkChanged()
+@@ -764,7 +785,11 @@
+                     true
+                 }
+ 
+-                if (!startAllowed || currentOptions == null) return@launch
++                if (currentOptions == null) {
++                    handleStartFailed()
++                    return@launch
++                }
++                if (!startAllowed) return@launch
+ 
+                 val started = performStartCore(currentOptions, requestPermission = true)
+                 if (!started) return@launch
+@@ -775,6 +800,7 @@
+             } catch (e: Exception) {
+                 ServicePlugin.appError("VpnPlugin", "Start failed: ${e.message}")
+                 GlobalState.updateRunState(RunState.STOP)
++                handleStartFailed()
+             }
+         }
+     }
+@@ -853,11 +879,15 @@
  
          val canStart = GlobalState.runLock.withLock {
              if (GlobalState.currentRunState != RunState.START) {
@@ -127,7 +192,7 @@ diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.k
  
          tunStartedAt = SystemClock.elapsedRealtime()
          val tunStarted = com.appshub.bettbox.core.Core.startTun(
-@@ -865,6 +878,8 @@
+@@ -866,6 +896,8 @@
              resolverProcess = this@VpnPlugin::resolverProcess,
          )
          if (!tunStarted) {
@@ -135,8 +200,8 @@ diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.k
 +            bettBoxService?.stop()
              ServicePlugin.appError("VpnPlugin", "Start TUN failed")
              GlobalState.runLock.withLock { GlobalState.updateRunState(RunState.STOP) }
-             if (notifyOnFailure) {
-@@ -896,6 +911,16 @@
+             handleStartFailed()
+@@ -895,6 +927,16 @@
              ServicePlugin.notifyRunStateChanged(RunState.START)
          }
          return started
@@ -153,7 +218,7 @@ diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.k
      }
  
      private fun startStickyService() {
-@@ -978,14 +1003,15 @@
+@@ -977,14 +1019,15 @@
          (serviceRef as? BettboxVpnService)?.clearEstablishedState()
          serviceRef?.stop()
  
@@ -174,10 +239,44 @@ diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/VpnPlugin.k
          }
  
          val context = BettboxApplication.getAppContext()
+@@ -1088,6 +1131,7 @@
+                         GlobalState.updateRunState(RunState.STOP)
+                     }
+                 }
++                handleStartFailed()
+             }
+         }
+ 
+@@ -1106,12 +1150,24 @@
+                 bindTimeoutJob?.cancel()
+                 bindTimeoutJob = null
+                 ServicePlugin.appError("VpnPlugin", "Bind service rejected")
++                GlobalState.runLock.withLock {
++                    if (GlobalState.currentRunState == RunState.PENDING) {
++                        GlobalState.updateRunState(RunState.STOP)
++                    }
++                }
++                handleStartFailed()
+             }
+         } catch (e: Exception) {
+             isBinding.set(false)
+             bindTimeoutJob?.cancel()
+             bindTimeoutJob = null
+             ServicePlugin.appError("VpnPlugin", "Bind service failed: ${e.message}")
++            GlobalState.runLock.withLock {
++                if (GlobalState.currentRunState == RunState.PENDING) {
++                    GlobalState.updateRunState(RunState.STOP)
++                }
++            }
++            handleStartFailed()
+         }
+     }
+ }
+\ No newline at end of file
 diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/AppPlugin.kt b/android/app/src/main/kotlin/com/appshub/bettbox/plugins/AppPlugin.kt
 --- a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/AppPlugin.kt
 +++ b/android/app/src/main/kotlin/com/appshub/bettbox/plugins/AppPlugin.kt
-@@ -374,19 +374,29 @@
+@@ -382,19 +382,29 @@
          val params = PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL)
          params.setAppPackageName(context.packageName)
          val sessionId = installer.createSession(params)
@@ -220,7 +319,7 @@ diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/AppPlugin.k
          }
          return true
      }
-@@ -686,10 +696,12 @@
+@@ -694,10 +704,12 @@
      }
  
      private fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
@@ -237,7 +336,7 @@ diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/plugins/AppPlugin.k
              ServicePlugin.notifyVpnStartFailed()
          }
          return true
-@@ -697,18 +709,20 @@
+@@ -705,18 +717,20 @@
  
      private fun onRequestPermissionsResultListener(requestCode: Int, permissions: Array<String>, grantResults: IntArray): Boolean {
          if (!isActivityAttached) return false

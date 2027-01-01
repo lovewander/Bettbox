@@ -1,0 +1,567 @@
+diff --git a/core/Clash.Meta/component/profile/cachefile/patch_open.go b/core/Clash.Meta/component/profile/cachefile/patch_open.go
+--- a/core/Clash.Meta/component/profile/cachefile/patch_open.go
++++ b/core/Clash.Meta/component/profile/cachefile/patch_open.go
+@@ -8,11 +8,15 @@
+ )
+ 
+ func OpenDB(path string, mode os.FileMode, options *bbolt.Options) (*bbolt.DB, error) {
++	if options == nil {
++		options = bbolt.DefaultOptions
++	}
+ 	if info, err := os.Stat(path); err == nil && info.Size() > 0 {
+-		if err = verifyDB(path, options, false, checkKeys); err != nil {
+-			return nil, err
+-		}
+-		if err = verifyDB(path, options, true, checkPages); err != nil {
++		// Run a single synchronous verification (with freelist preloaded) in the
++		// current goroutine so SetPanicOnFault + recover() actually catch mmap
++		// SIGBUS/panic faults (tx.Check() spawns a child goroutine that cannot be
++		// recovered from here) and avoid opening/scanning the DB twice.
++		if err = verifyDB(path, options, true, checkKeys); err != nil {
+ 			return nil, err
+ 		}
+ 	}
+@@ -34,6 +38,17 @@
+ 	return db.View(check)
+ }
+ 
++func checkBucket(bucket *bbolt.Bucket) error {
++	return bucket.ForEach(func(k, v []byte) error {
++		if v == nil {
++			if sub := bucket.Bucket(k); sub != nil {
++				return checkBucket(sub)
++			}
++		}
++		return nil
++	})
++}
++
+ func checkKeys(tx *bbolt.Tx) error {
+ 	info, err := os.Stat(tx.DB().Path())
+ 	if err != nil {
+@@ -43,13 +58,6 @@
+ 		return bbolt.ErrInvalid
+ 	}
+ 	return tx.ForEach(func(_ []byte, bucket *bbolt.Bucket) error {
+-		return bucket.ForEach(func(_, _ []byte) error { return nil })
++		return checkBucket(bucket)
+ 	})
+ }
+-
+-func checkPages(tx *bbolt.Tx) (err error) {
+-	for range tx.Check() {
+-		err = bbolt.ErrInvalid
+-	}
+-	return err
+-}
+diff --git a/core/Clash.Meta/hub/route/connections.go b/core/Clash.Meta/hub/route/connections.go
+--- a/core/Clash.Meta/hub/route/connections.go
++++ b/core/Clash.Meta/hub/route/connections.go
+@@ -35,7 +35,7 @@
+ 	interval := time.Second
+ 	if intervalStr != "" {
+ 		ms, err := strconv.ParseInt(intervalStr, 10, 64)
+-		if err != nil || ms <= 0 || ms > int64(math.MaxInt64/time.Millisecond) {
++		if err != nil || ms < 100 || ms > int64(math.MaxInt64/time.Millisecond) {
+ 			render.Status(r, http.StatusBadRequest)
+ 			render.JSON(w, r, ErrBadRequest)
+ 			return
+diff --git a/core/Clash.Meta/hub/route/server.go b/core/Clash.Meta/hub/route/server.go
+--- a/core/Clash.Meta/hub/route/server.go
++++ b/core/Clash.Meta/hub/route/server.go
+@@ -374,6 +374,7 @@
+ 		if err != nil {
+ 			return
+ 		}
++		defer wsConn.Close()
+ 	}
+ 
+ 	if wsConn == nil {
+@@ -426,6 +427,7 @@
+ 		if err != nil {
+ 			return
+ 		}
++		defer wsConn.Close()
+ 	}
+ 
+ 	if wsConn == nil {
+@@ -515,6 +517,7 @@
+ 		if err != nil {
+ 			return
+ 		}
++		defer wsConn.Close()
+ 	}
+ 
+ 	if wsConn == nil {
+diff --git a/core/Clash.Meta/hub/route/local_client.go b/core/Clash.Meta/hub/route/local_client.go
+--- a/core/Clash.Meta/hub/route/local_client.go
++++ b/core/Clash.Meta/hub/route/local_client.go
+@@ -8,6 +8,7 @@
+ 
+ 	"github.com/metacubex/http"
+ 	"github.com/metacubex/http/httptest"
++	"github.com/metacubex/mihomo/log"
+ )
+ 
+ const localClientUserAgent = "mihomo-local-client"
+@@ -100,6 +101,11 @@
+ 	ctx, cancel := context.WithCancel(ctx)
+ 	go func() {
+ 		defer cancel()
++		defer func() {
++			if r := recover(); r != nil {
++				log.Errorln("[Route] local client subscribe panic: %v", r)
++			}
++		}()
+ 		c.serve(req.WithContext(ctx), callback)
+ 	}()
+ 	return cancel, nil
+diff --git a/core/Clash.Meta/listener/listener.go b/core/Clash.Meta/listener/listener.go
+--- a/core/Clash.Meta/listener/listener.go
++++ b/core/Clash.Meta/listener/listener.go
+@@ -664,43 +664,57 @@
+ func GetPorts() *Ports {
+ 	ports := &Ports{}
+ 
++	httpMux.Lock()
+ 	if httpListener != nil {
+ 		_, portStr, _ := net.SplitHostPort(httpListener.Address())
+ 		port, _ := strconv.Atoi(portStr)
+ 		ports.Port = port
+ 	}
+-
++	httpMux.Unlock()
++
++	socksMux.Lock()
+ 	if socksListener != nil {
+ 		_, portStr, _ := net.SplitHostPort(socksListener.Address())
+ 		port, _ := strconv.Atoi(portStr)
+ 		ports.SocksPort = port
+ 	}
+-
++	socksMux.Unlock()
++
++	redirMux.Lock()
+ 	if redirListener != nil {
+ 		_, portStr, _ := net.SplitHostPort(redirListener.Address())
+ 		port, _ := strconv.Atoi(portStr)
+ 		ports.RedirPort = port
+ 	}
+-
++	redirMux.Unlock()
++
++	tproxyMux.Lock()
+ 	if tproxyListener != nil {
+ 		_, portStr, _ := net.SplitHostPort(tproxyListener.Address())
+ 		port, _ := strconv.Atoi(portStr)
+ 		ports.TProxyPort = port
+ 	}
+-
++	tproxyMux.Unlock()
++
++	mixedMux.Lock()
+ 	if mixedListener != nil {
+ 		_, portStr, _ := net.SplitHostPort(mixedListener.Address())
+ 		port, _ := strconv.Atoi(portStr)
+ 		ports.MixedPort = port
+ 	}
+-
++	mixedMux.Unlock()
++
++	ssMux.Lock()
+ 	if shadowSocksListener != nil {
+ 		ports.ShadowSocksConfig = shadowSocksListener.Config()
+ 	}
+-
++	ssMux.Unlock()
++
++	vmessMux.Lock()
+ 	if vmessListener != nil {
+ 		ports.VmessConfig = vmessListener.Config()
+ 	}
++	vmessMux.Unlock()
+ 
+ 	return ports
+ }
+diff --git a/core/Clash.Meta/component/profile/cachefile/patch_fakeip_batch.go b/core/Clash.Meta/component/profile/cachefile/patch_fakeip_batch.go
+--- a/core/Clash.Meta/component/profile/cachefile/patch_fakeip_batch.go
++++ b/core/Clash.Meta/component/profile/cachefile/patch_fakeip_batch.go
+@@ -222,6 +222,9 @@
+ 
+ func (b *fakeipBatch) putAllocation(ip netip.Addr, host, offsetKey string) {
+ 	addr := ip.AsSlice()
++	if len(addr) == 0 || len(host) == 0 || len(offsetKey) == 0 {
++		return
++	}
+ 	b.mu.Lock()
+ 	defer b.mu.Unlock()
+ 	if b.closed || b.cache.DB == nil {
+diff --git a/core/hub.go b/core/hub.go
+--- a/core/hub.go
++++ b/core/hub.go
+@@ -94,6 +94,12 @@
+ 		ensureLogSubscriber()
+ 		platform.InitPermissionGuard(params.HomeDir)
+ 		t.StartNetworkMonitor(func() {
++			runLock.Lock()
++			active := isInit && isRunning
++			runLock.Unlock()
++			if !active {
++				return
++			}
+ 			log.Infoln("[APP] Default interface changed, resetting connections")
+ 			handleResetConnections()
+ 		}, func() {
+@@ -120,6 +126,7 @@
+ 	runLock.Lock()
+ 	defer runLock.Unlock()
+ 	isRunning = false
++	blockedMixedPort = 0
+ 	stopListeners()
+ 	closeConnections()
+ 	renewInboundListeners()
+diff --git a/core/tun/ipv6.go b/core/tun/ipv6.go
+--- a/core/tun/ipv6.go
++++ b/core/tun/ipv6.go
+@@ -185,7 +185,9 @@
+ 				return
+ 			}
+ 			lastIndex = current.Index
+-			go onInterfaceChange()
++			if onInterfaceChange != nil {
++				go onInterfaceChange()
++			}
+ 		})
+ 		monitor.RegisterCallback(scheduleIPv6FallbackCheck)
+ 		go func() {
+diff --git a/core/profile/nodes.go b/core/profile/nodes.go
+--- a/core/profile/nodes.go
++++ b/core/profile/nodes.go
+@@ -535,7 +535,7 @@
+ 			}
+ 		}
+ 		isOverlay := overlay.IsProxy(proxy)
+-		exclude := "^" + regexp.QuoteMeta(name) + "$"
++		exclude := "^" + strings.ReplaceAll(regexp.QuoteMeta(name), "`", `\x60`) + "$"
+ 		for _, group := range raw.ProxyGroup {
+ 			current, ok := groupName(group)
+ 			if !ok {
+diff --git a/core/profile/patch.go b/core/profile/patch.go
+--- a/core/profile/patch.go
++++ b/core/profile/patch.go
+@@ -641,6 +641,13 @@
+ 	if params.OverrideRules != nil {
+ 		addRules(params.OverrideRules.Rules)
+ 	}
++	if params.GlobalRules != nil {
++		addRules(params.GlobalRules.Rules)
++	}
++	if params.SharedRules != nil {
++		addRules(params.SharedRules.Rules)
++		addName(params.SharedRules.Fallback)
++	}
+ 	for _, proxy := range raw.Proxy {
+ 		addName(proxy["dialer-proxy"])
+ 	}
+diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/modules/SmartAutoStop.kt b/android/app/src/main/kotlin/com/appshub/bettbox/modules/SmartAutoStop.kt
+--- a/android/app/src/main/kotlin/com/appshub/bettbox/modules/SmartAutoStop.kt
++++ b/android/app/src/main/kotlin/com/appshub/bettbox/modules/SmartAutoStop.kt
+@@ -33,8 +33,14 @@
+         val isSmartStopped = GlobalState.isSmartStopped
+         val ips = VpnPlugin.getLocalIpAddresses()
+         val gateways = VpnPlugin.getLocalGateways()
++        val isCellular = VpnPlugin.isCellularUpstream()
+         if (GlobalState.smartStopOverride) {
+-            val network = NetworkMatcher.networkKey(ips)
++            val network = when {
++                isCellular -> "cellular:${VpnPlugin.getCellularKey()}"
++                ips.isNotEmpty() -> NetworkMatcher.networkKey(ips)
++                VpnPlugin.hasPhysicalNetwork() -> "physical-no-ipv4"
++                else -> "offline"
++            }
+             if (overrideNetwork == null) overrideNetwork = network
+             if (networks.isEmpty() || overrideNetwork != network) {
+                 overrideNetwork = null
+@@ -45,7 +51,7 @@
+         }
+         var shouldStop = false
+         if (networks.isNotEmpty()) {
+-            if (NetworkMatcher.matchesCellular(networks) && VpnPlugin.isCellularUpstream()) {
++            if (NetworkMatcher.matchesCellular(networks) && isCellular) {
+                 shouldStop = overrideNetwork == null
+             } else if (ips.isNotEmpty() || gateways.isNotEmpty()) {
+                 shouldStop = overrideNetwork == null &&
+diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/ColdStart.kt b/android/app/src/main/kotlin/com/appshub/bettbox/ColdStart.kt
+--- a/android/app/src/main/kotlin/com/appshub/bettbox/ColdStart.kt
++++ b/android/app/src/main/kotlin/com/appshub/bettbox/ColdStart.kt
+@@ -183,7 +183,8 @@
+         if (options.enable && !vpnPermitted()) return fail("VPN permission required")
+         Core.startListeners()
+         GlobalState.isNotificationHighPriority = snapshot.highPriorityNotification
+-        withContext(Dispatchers.Main) { VpnPlugin.handleStart(vpnOptions() ?: options) }
++        val startOptions = vpnOptions() ?: options
++        withContext(Dispatchers.Main) { VpnPlugin.handleStart(startOptions) }
+         SmartAutoStop.check(delayMs = SMART_CHECK_DELAY_MS)
+         if (snapshot.speedNotification) {
+             VpnPlugin.handleUpdateNotificationSpeed(snapshot.profileName, "↑0B/s ↓0B/s")
+diff --git a/android/app/src/main/kotlin/com/appshub/bettbox/widget/HomeWidgetRenderer.kt b/android/app/src/main/kotlin/com/appshub/bettbox/widget/HomeWidgetRenderer.kt
+--- a/android/app/src/main/kotlin/com/appshub/bettbox/widget/HomeWidgetRenderer.kt
++++ b/android/app/src/main/kotlin/com/appshub/bettbox/widget/HomeWidgetRenderer.kt
+@@ -40,8 +40,10 @@
+     private val dark = data?.optJSONObject("dark")
+     private val hasProfile = data?.optBoolean("hasProfile") == true
+ 
+-    private fun color(set: JSONObject?, key: String, fallback: Long): Int =
+-        (set?.optLong(key, fallback) ?: fallback).toInt()
++    private fun color(set: JSONObject?, key: String, fallback: Long): Int {
++        val value = set?.optLong(key, 0L) ?: 0L
++        return (if (value != 0L) value else fallback).toInt()
++    }
+ 
+     private fun colors(key: String): Pair<Int, Int> = when (key) {
+         "surface" -> color(light, key, 0xFFEEF4F2) to color(dark, key, 0xFF1B2120)
+diff --git a/windows/runner/win32_window.cpp b/windows/runner/win32_window.cpp
+--- a/windows/runner/win32_window.cpp
++++ b/windows/runner/win32_window.cpp
+@@ -20,11 +20,11 @@
+ 
+ #ifdef BETTBOX_DEV
+   constexpr const wchar_t kWindowClassName[] = L"BETTBOX_DEV_RUNNER_WIN32_WINDOW";
++  const UINT kActivateMessage = RegisterWindowMessage(L"BETTBOX_DEV_ACTIVATE_WINDOW");
+ #else
+   constexpr const wchar_t kWindowClassName[] = L"BETTBOX_RUNNER_WIN32_WINDOW";
++  const UINT kActivateMessage = RegisterWindowMessage(L"BETTBOX_ACTIVATE_WINDOW");
+ #endif
+-
+-  const UINT kActivateMessage = RegisterWindowMessage(L"BETTBOX_ACTIVATE_WINDOW");
+ 
+   /// Registry key for app theme preference.
+   ///
+@@ -195,7 +195,10 @@
+   }
+ 
+   ChangeWindowMessageFilterEx(window, WM_COPYDATA, MSGFLT_ALLOW, nullptr);
+-  ChangeWindowMessageFilterEx(window, kActivateMessage, MSGFLT_ALLOW, nullptr);
++  if (kActivateMessage != 0)
++  {
++    ChangeWindowMessageFilterEx(window, kActivateMessage, MSGFLT_ALLOW, nullptr);
++  }
+ 
+   UpdateTheme(window);
+ 
+@@ -219,8 +222,14 @@
+ 
+     DWORD process_id = 0;
+     GetWindowThreadProcessId(hwnd, &process_id);
+-    AllowSetForegroundWindow(process_id);
+-    PostMessage(hwnd, kActivateMessage, 0, 0);
++    if (process_id != 0)
++    {
++      AllowSetForegroundWindow(process_id);
++    }
++    if (kActivateMessage != 0)
++    {
++      PostMessage(hwnd, kActivateMessage, 0, 0);
++    }
+ 
+     // Window has been found, don't create another one.
+     return true;
+@@ -259,7 +268,7 @@
+                             WPARAM const wparam,
+                             LPARAM const lparam) noexcept
+ {
+-  if (message == kActivateMessage)
++  if (kActivateMessage != 0 && message == kActivateMessage)
+   {
+     BringToFront(hwnd);
+     return 0;
+@@ -316,8 +325,10 @@
+          wparam == PBT_APMRESUMECRITICAL) &&
+         IsWindowVisible(hwnd) && !IsIconic(hwnd))
+     {
++      RECT rect = GetClientArea();
+       PostMessage(hwnd, WM_SIZE,
+-                  IsZoomed(hwnd) ? SIZE_MAXIMIZED : SIZE_RESTORED, 0);
++                  IsZoomed(hwnd) ? SIZE_MAXIMIZED : SIZE_RESTORED,
++                  MAKELPARAM(rect.right - rect.left, rect.bottom - rect.top));
+     }
+     return TRUE;
+ 
+diff --git a/lib/controller/profiles.dart b/lib/controller/profiles.dart
+--- a/lib/controller/profiles.dart
++++ b/lib/controller/profiles.dart
+@@ -352,7 +352,15 @@
+   Future<void> addProfileFormQrCode() async {
+     final text = await safeRun(picker.pickerConfigQRCode);
+     if (text == null) return;
+-    unawaited(text.isProfileUrl ? addProfileFormURL(text) : importNodes(text));
++    final trimmed = text.trim();
++    if (trimmed.isEmpty) return;
++    if (trimmed.isFileUrl) {
++      commonPrint.warn('Rejected file:// URL from QR code import');
++      return;
++    }
++    unawaited(
++      trimmed.isProfileUrl ? addProfileFormURL(trimmed) : importNodes(trimmed),
++    );
+   }
+ 
+   void setProvider(ExternalProvider? provider) {
+diff --git a/lib/common/request.dart b/lib/common/request.dart
+--- a/lib/common/request.dart
++++ b/lib/common/request.dart
+@@ -272,9 +272,20 @@
+     Future<T> Function(Dio dio) action, {
+     required bool skipCertVerify,
+   }) async {
+-    final dio = Dio();
++    final dio = Dio(
++      BaseOptions(
++        connectTimeout: const Duration(seconds: 15),
++        sendTimeout: const Duration(seconds: 30),
++        receiveTimeout: const Duration(seconds: 30),
++      ),
++    );
++    var acquired = false;
+     try {
+       final port = await clashCore.startToolProxy();
++      if (port <= 0) {
++        throw Exception('Failed to start direct tool proxy');
++      }
++      acquired = true;
+       final route = clashCore.toolProxyRoute(UsedProxy.DIRECT.name, port);
+       dio.httpClientAdapter = IOHttpClientAdapter(
+         createHttpClient: () {
+@@ -291,7 +302,9 @@
+       return await action(dio);
+     } finally {
+       dio.close(force: true);
+-      unawaited(clashCore.stopToolProxy());
++      if (acquired) {
++        unawaited(clashCore.stopToolProxy());
++      }
+     }
+   }
+ 
+diff --git a/lib/clash/core.dart b/lib/clash/core.dart
+--- a/lib/clash/core.dart
++++ b/lib/clash/core.dart
+@@ -925,12 +925,13 @@
+   final Lock _toolProxyLock = Lock();
+ 
+   Future<int> startToolProxy({bool acquire = true}) {
+-    if (acquire) _toolProxyUsers++;
+     return _toolProxyLock.synchronized(() async {
+       final value = await clashInterface.toolboxInvoke(
+         ActionMethod.startToolProxy,
+       );
+-      return int.tryParse(value) ?? 0;
++      final port = int.tryParse(value) ?? 0;
++      if (acquire && port > 0) _toolProxyUsers++;
++      return port;
+     });
+   }
+ 
+@@ -943,8 +944,8 @@
+   }
+ 
+   Future<void> stopToolProxy() {
+-    if (_toolProxyUsers > 0) _toolProxyUsers--;
+     return _toolProxyLock.synchronized(() async {
++      if (_toolProxyUsers > 0) _toolProxyUsers--;
+       if (_toolProxyUsers > 0) return;
+       await clashInterface
+           .toolboxInvoke(ActionMethod.stopToolProxy)
+diff --git a/lib/common/managed_script.dart b/lib/common/managed_script.dart
+--- a/lib/common/managed_script.dart
++++ b/lib/common/managed_script.dart
+@@ -578,7 +578,8 @@
+                   'tag': match.group(2),
+                   if (index?.chinaDns(key) == true) 'cn': true,
+                 }
+-              else if (CustomRuleSet.parse(key) case final custom?)
++              else if (CustomRuleSet.parse(key) case final custom?
++                  when custom.supported)
+                 {
+                   'type': switch (custom.behavior) {
+                     CustomRuleSet.ipcidr => 'geoip',
+diff --git a/lib/common/rule_text.dart b/lib/common/rule_text.dart
+--- a/lib/common/rule_text.dart
++++ b/lib/common/rule_text.dart
+@@ -19,10 +19,10 @@
+ final _keyRegex = RegExp(r'''^(?:-\s+)?["']?([\w.+-]+)["']?\s*:(?:\s|$)''');
+ final _itemRegex = RegExp(r'^-\s+');
+ final _quotedRegex = RegExp(r'''^(?:"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')''');
+-final _tailRegex = RegExp(r'(?:\s+#.*|\s*,)$');
++final _tailRegex = RegExp(r'(?:(?:\s*,)?\s+#.*|\s*,)$');
+ final _bracketRegex = RegExp(r'[()\[\]{}]');
+ final _typeRegex = RegExp(r'^[A-Z][A-Z\d-]+$');
+-final _removedRegex = RegExp('delete|remove');
++final _removedRegex = RegExp('delete|remove', caseSensitive: false);
+ final _nestedRuleSetRegex = RegExp(
+   r'\(\s*RULE-SET\s*,\s*([^,)]+)',
+   caseSensitive: false,
+@@ -118,10 +118,10 @@
+   final content = parts[1];
+   if (content.isEmpty) return null;
+   final options = parts.skip(2);
+-  final target = options.firstWhere(
+-    (item) => item != _noResolve && item != _src,
+-    orElse: () => '',
+-  );
++  final target = options.firstWhere((item) {
++    final lower = item.toLowerCase();
++    return lower != _noResolve && lower != _src;
++  }, orElse: () => '');
+   final isRuleSet = action == RuleAction.RULE_SET;
+   final isSubRule = action == RuleAction.SUB_RULE;
+   return ParsedRule(
+@@ -130,7 +130,7 @@
+     ruleProvider: isRuleSet ? content : null,
+     ruleTarget: isSubRule ? null : target,
+     subRule: isSubRule ? target : null,
+-    noResolve: options.contains(_noResolve),
+-    src: options.contains(_src),
++    noResolve: options.any((item) => item.toLowerCase() == _noResolve),
++    src: options.any((item) => item.toLowerCase() == _src),
+   );
+ }
+diff --git a/lib/common/window.dart b/lib/common/window.dart
+--- a/lib/common/window.dart
++++ b/lib/common/window.dart
+@@ -18,7 +18,8 @@
+ typedef WindowPlacement = ({Offset? position, Size size, bool isCut});
+ 
+ WindowDisplay _toWindowDisplay(Display display) {
+-  final scale = (display.scaleFactor ?? 1).toDouble();
++  final rawScale = (display.scaleFactor ?? 1).toDouble();
++  final scale = rawScale > 0 && rawScale.isFinite ? rawScale : 1.0;
+   final origin = (display.visiblePosition ?? Offset.zero) * scale;
+   return (
+     bounds: origin & display.size * scale,
+@@ -68,6 +69,7 @@
+         titleBar.bottom > area.bottom + edge) {
+       return 0;
+     }
++    if (titleBar.width <= 0) return 0;
+     final visible =
+         math.min(titleBar.right, area.right) -
+         math.max(titleBar.left, area.left);
+diff --git a/lib/clash/message.dart b/lib/clash/message.dart
+--- a/lib/clash/message.dart
++++ b/lib/clash/message.dart
+@@ -46,11 +46,11 @@
+               TracerouteState.fromJson(m.data as Map<String, Object?>),
+             );
+           case AppMessageType.tunForwarding:
+-            listener.onTunForwarding(m.data as String);
++            listener.onTunForwarding(m.data?.toString() ?? '');
+           case AppMessageType.tunFailed:
+-            listener.onTunFailed(m.data as String);
++            listener.onTunFailed(m.data?.toString() ?? '');
+           case AppMessageType.mixedPort:
+-            listener.onMixedPort(m.data as int);
++            listener.onMixedPort((m.data as num?)?.toInt() ?? 0);
+         }
+       }
+     });
